@@ -129,6 +129,16 @@ public actor PrivateAdapterManager {
         try adapterDirectory(id: id)
     }
 
+    public func observedDoctor(id: String, journal: IssueJournal = IssueJournal()) async throws -> PrivateAdapterDoctorResponse {
+        try await IssueJournal.observe(journal: journal, scope: .privateAdapter, stage: .doctor) {
+            let result = try doctor(id: id)
+            if !result.ok {
+                IssueJournal.record(scope: .privateAdapter, stage: .doctor, component: .privateAdapter, kind: .runtimeFailure)
+            }
+            return result
+        }
+    }
+
     public func doctor(id: String) throws -> PrivateAdapterDoctorResponse {
         let manifest = try manifest(id: id)
         let executable = try executableURL(manifest: manifest)

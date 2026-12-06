@@ -100,3 +100,10 @@ These are intentionally separate from the default primary-media archive. Audio-o
 - [ ] Code signing
 - [ ] Hardened Runtime and sandbox/entitlement review
 - [ ] Notarized `.app` / DMG release pipeline
+
+
+## Evidence-driven maintenance
+
+- [x] Shared local operation observations, typed failure categories, bounded aggregate evidence and machine-readable candidate review.
+- [x] Agent resume and focused validation guide; reusable isolated CLI contract check in CI.
+- [ ] Measure actual investigation effort and add only proven high-value observation/validation improvements.

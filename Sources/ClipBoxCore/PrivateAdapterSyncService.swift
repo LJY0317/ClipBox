@@ -24,42 +24,44 @@ public actor PrivateAdapterSyncService {
         browser: BrowserCookieSource,
         limit: Int? = 100
     ) async throws -> PrivateAdapterScanResult {
-        let response = try await manager.scan(
-            id: adapterID,
-            collection: collection,
-            browser: browser,
-            limit: limit
-        )
-        let site = siteKey(adapterID)
-        var scanItems: [CollectionScanItem] = []
-        scanItems.reserveCapacity(response.items.count)
+        return try await IssueJournal.observe(journal: IssueJournal(archive: archive), scope: .privateAdapter, stage: .scan) {
+            let response = try await manager.scan(
+                id: adapterID,
+                collection: collection,
+                browser: browser,
+                limit: limit
+            )
+            let site = siteKey(adapterID)
+            var scanItems: [CollectionScanItem] = []
+            scanItems.reserveCapacity(response.items.count)
 
-        for adapterItem in response.items {
-            let item = normalizedItem(
-                adapterItem,
-                site: site,
-                collection: collection
-            )
-            let previouslySeen = try await archive.collectionContains(
-                site: site,
-                collectionName: collection,
-                mediaID: item.mediaID
-            )
-            let alreadyDownloaded = try await archive.downloaded(identity: item.archiveIdentity)
-            scanItems.append(
-                CollectionScanItem(
-                    item: item,
-                    previouslySeen: previouslySeen,
-                    alreadyDownloaded: alreadyDownloaded
+            for adapterItem in response.items {
+                let item = normalizedItem(
+                    adapterItem,
+                    site: site,
+                    collection: collection
                 )
+                let previouslySeen = try await archive.collectionContains(
+                    site: site,
+                    collectionName: collection,
+                    mediaID: item.mediaID
+                )
+                let alreadyDownloaded = try await archive.downloaded(identity: item.archiveIdentity)
+                scanItems.append(
+                    CollectionScanItem(
+                        item: item,
+                        previouslySeen: previouslySeen,
+                        alreadyDownloaded: alreadyDownloaded
+                    )
+                )
+            }
+
+            return PrivateAdapterScanResult(
+                adapterID: adapterID,
+                collection: collection,
+                items: scanItems
             )
         }
-
-        return PrivateAdapterScanResult(
-            adapterID: adapterID,
-            collection: collection,
-            items: scanItems
-        )
     }
 
     public func sync(
@@ -70,119 +72,126 @@ public actor PrivateAdapterSyncService {
         limit: Int? = 100,
         dryRun: Bool = false
     ) async throws -> PrivateAdapterSyncResult {
-        let adapterResponse = try await manager.scan(
-            id: adapterID,
-            collection: collection,
-            browser: browser,
-            limit: limit
-        )
-        let site = siteKey(adapterID)
-        var normalized: [(PrivateAdapterMediaItem, CollectionScanItem)] = []
-        for adapterItem in adapterResponse.items {
-            let item = normalizedItem(adapterItem, site: site, collection: collection)
-            let previouslySeen = try await archive.collectionContains(
-                site: site,
-                collectionName: collection,
-                mediaID: item.mediaID
+        return try await IssueJournal.observe(journal: IssueJournal(archive: archive), scope: .privateAdapter, stage: dryRun ? .scan : .sync) {
+            let adapterResponse = try await manager.scan(
+                id: adapterID,
+                collection: collection,
+                browser: browser,
+                limit: limit
             )
-            let alreadyDownloaded = try await archive.downloaded(identity: item.archiveIdentity)
-            normalized.append((
-                adapterItem,
-                CollectionScanItem(
-                    item: item,
-                    previouslySeen: previouslySeen,
-                    alreadyDownloaded: alreadyDownloaded
+            let site = siteKey(adapterID)
+            var normalized: [(PrivateAdapterMediaItem, CollectionScanItem)] = []
+            for adapterItem in adapterResponse.items {
+                let item = normalizedItem(adapterItem, site: site, collection: collection)
+                let previouslySeen = try await archive.collectionContains(
+                    site: site,
+                    collectionName: collection,
+                    mediaID: item.mediaID
                 )
-            ))
-        }
+                let alreadyDownloaded = try await archive.downloaded(identity: item.archiveIdentity)
+                normalized.append((
+                    adapterItem,
+                    CollectionScanItem(
+                        item: item,
+                        previouslySeen: previouslySeen,
+                        alreadyDownloaded: alreadyDownloaded
+                    )
+                ))
+            }
 
-        let candidates = normalized.filter { !$0.1.alreadyDownloaded }
-        if dryRun {
+            let candidates = normalized.filter { !$0.1.alreadyDownloaded }
+            if dryRun {
+                return PrivateAdapterSyncResult(
+                    adapterID: adapterID,
+                    collection: collection,
+                    scanned: normalized.count,
+                    unarchived: candidates.count,
+                    downloaded: 0,
+                    skippedAlreadyArchived: normalized.count - candidates.count,
+                    failed: 0,
+                    dryRun: true,
+                    failures: []
+                )
+            }
+
+            _ = try await archive.recordCollectionItems(normalized.map { $0.1.item })
+            let preferences = (try? ClipBoxPreferencesStore.load()) ?? ClipBoxPreferences()
+            let destination = try ClipBoxPaths.ensureDownloadDirectory(
+                outputDirectory ?? preferences.resolvedOutputDirectory
+            )
+
+            var downloaded = 0
+            var failures: [CollectionSyncFailure] = []
+            for (adapterItem, scanItem) in candidates {
+                try Task.checkCancellation()
+                let metadata = mediaMetadata(
+                    adapterItem,
+                    site: site,
+                    collectionItem: scanItem.item
+                )
+                try await archive.record(
+                    media: metadata,
+                    collection: collection,
+                    status: .downloading
+                )
+
+                do {
+                    let outputPath: String
+                    switch adapterItem.download.strategy {
+                    case .direct:
+                        outputPath = try await directDownloader.download(
+                            item: scanItem.item,
+                            outputDirectory: destination
+                        )
+                    case .ytDlp:
+                        outputPath = try await ytDlp.download(
+                            url: adapterItem.download.url,
+                            outputDirectory: destination,
+                            cookiesFromBrowser: browser
+                        )
+                    }
+                    try await archive.record(
+                        media: metadata,
+                        collection: collection,
+                        status: .downloaded,
+                        outputPath: outputPath,
+                        formatID: metadata.formatID
+                    )
+                    downloaded += 1
+                } catch is CancellationError {
+                    // Keep the incomplete archive record retryable, not a failed item.
+                    throw CancellationError()
+                } catch {
+                    IssueJournal.record(error, scope: .privateAdapter, stage: .download)
+                    try? await archive.record(
+                        media: metadata,
+                        collection: collection,
+                        status: .failed,
+                        error: error.localizedDescription
+                    )
+                    failures.append(
+                        CollectionSyncFailure(
+                            site: site,
+                            mediaID: adapterItem.mediaID,
+                            title: adapterItem.title,
+                            error: error.localizedDescription
+                        )
+                    )
+                }
+            }
+
             return PrivateAdapterSyncResult(
                 adapterID: adapterID,
                 collection: collection,
                 scanned: normalized.count,
                 unarchived: candidates.count,
-                downloaded: 0,
+                downloaded: downloaded,
                 skippedAlreadyArchived: normalized.count - candidates.count,
-                failed: 0,
-                dryRun: true,
-                failures: []
+                failed: failures.count,
+                dryRun: false,
+                failures: failures
             )
         }
-
-        _ = try await archive.recordCollectionItems(normalized.map { $0.1.item })
-        let preferences = (try? ClipBoxPreferencesStore.load()) ?? ClipBoxPreferences()
-        let destination = try ClipBoxPaths.ensureDownloadDirectory(
-            outputDirectory ?? preferences.resolvedOutputDirectory
-        )
-
-        var downloaded = 0
-        var failures: [CollectionSyncFailure] = []
-        for (adapterItem, scanItem) in candidates {
-            let metadata = mediaMetadata(
-                adapterItem,
-                site: site,
-                collectionItem: scanItem.item
-            )
-            try await archive.record(
-                media: metadata,
-                collection: collection,
-                status: .downloading
-            )
-
-            do {
-                let outputPath: String
-                switch adapterItem.download.strategy {
-                case .direct:
-                    outputPath = try await directDownloader.download(
-                        item: scanItem.item,
-                        outputDirectory: destination
-                    )
-                case .ytDlp:
-                    outputPath = try await ytDlp.download(
-                        url: adapterItem.download.url,
-                        outputDirectory: destination,
-                        cookiesFromBrowser: browser
-                    )
-                }
-                try await archive.record(
-                    media: metadata,
-                    collection: collection,
-                    status: .downloaded,
-                    outputPath: outputPath,
-                    formatID: metadata.formatID
-                )
-                downloaded += 1
-            } catch {
-                try? await archive.record(
-                    media: metadata,
-                    collection: collection,
-                    status: .failed,
-                    error: error.localizedDescription
-                )
-                failures.append(
-                    CollectionSyncFailure(
-                        site: site,
-                        mediaID: adapterItem.mediaID,
-                        title: adapterItem.title,
-                        error: error.localizedDescription
-                    )
-                )
-            }
-        }
-
-        return PrivateAdapterSyncResult(
-            adapterID: adapterID,
-            collection: collection,
-            scanned: normalized.count,
-            unarchived: candidates.count,
-            downloaded: downloaded,
-            skippedAlreadyArchived: normalized.count - candidates.count,
-            failed: failures.count,
-            dryRun: false,
-            failures: failures
-        )
     }
 
     private func siteKey(_ adapterID: String) -> String {

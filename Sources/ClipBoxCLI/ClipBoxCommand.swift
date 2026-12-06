@@ -83,6 +83,9 @@ struct ClipBoxCommand {
         case "sync":
             try await runCollectionSync(arguments: arguments, json: wantsJSON)
 
+        case "issues":
+            try runIssues(arguments: arguments, json: wantsJSON)
+
         case "history":
             try await runHistory(arguments: arguments, json: wantsJSON)
 
@@ -153,7 +156,7 @@ struct ClipBoxCommand {
                 throw CLIError.missingArgument("Usage: clipbox adapter doctor <id> [--json]")
             }
             let manager = PrivateAdapterManager()
-            let response = try await manager.doctor(id: id)
+            let response = try await manager.observedDoctor(id: id)
             if json {
                 try printJSON(response)
             } else {
@@ -359,7 +362,7 @@ struct ClipBoxCommand {
         let username = try removeOption("--username", from: &remaining)
         guard remaining.isEmpty else { throw CLIError.invalidArgument("Unexpected session check arguments") }
         let result = try await GalleryDlClient().checkSession(
-            BrowserSession(browser: browser, profile: profile, container: container), accountName: username
+            BrowserSession(browser: browser, profile: profile, container: container), accountName: username, journal: IssueJournal()
         )
         if json {
             try printJSON(SessionCheckPayload(
@@ -517,6 +520,51 @@ struct ClipBoxCommand {
     private static func checkSyncCompletion(failed: Int, remaining: Int = 0, stopped: Bool = false) throws {
         if failed > 0 || remaining > 0 || stopped {
             throw CLIError.incompleteSync
+        }
+    }
+
+    private static func runIssues(arguments: [String], json: Bool) throws {
+        var arguments = arguments
+        let next = removeFlag("--next", from: &arguments)
+        let id = try removeOption("--id", from: &arguments)
+        let acknowledge = try removeOption("--acknowledge", from: &arguments)
+        let revision = try removeOption("--revision", from: &arguments)
+        try validatePositionals(arguments, atMost: 0)
+        guard [next, id != nil, acknowledge != nil].filter({ $0 }).count <= 1,
+              (acknowledge != nil) == (revision != nil) else {
+            throw CLIError.invalidArgument("Choose --next, --id, or --acknowledge with --revision.")
+        }
+        let journal = IssueJournal()
+        func display(_ issue: ImprovementIssue?) throws {
+            if json {
+                try printJSON(issue)
+            } else if let issue {
+                print("\(issue.id)\t\(issue.disposition.rawValue)\t\(issue.occurrences) occurrences / \(issue.affectedRuns) runs\t\(issue.reviewed ? "reviewed" : "unreviewed")\t\(issue.revision.uuidString)")
+            } else {
+                print("No unreviewed investigation candidate.")
+            }
+        }
+        if let acknowledge, let revision {
+            guard let value = UUID(uuidString: revision) else {
+                throw CLIError.invalidArgument("--revision must be a UUID from the current issue.")
+            }
+            try display(journal.acknowledge(id: acknowledge, revision: value))
+        } else if next {
+            try display(journal.next())
+        } else {
+            let report = try journal.report()
+            if let id {
+                guard let issue = report.issues.first(where: { $0.id == id }) else { throw IssueJournalError.notFound }
+                try display(issue)
+            } else if json {
+                try printJSON(report)
+            } else {
+                if report.issues.isEmpty { print("No retained issues. This does not prove that unobserved operations succeeded.") }
+                for issue in report.issues { try display(issue) }
+                for operation in report.operations {
+                    print("\(operation.scope.rawValue).\(operation.stage.rawValue)\tcompleted=\(operation.completedRuns) failed=\(operation.failedRuns) interrupted=\(operation.interruptedRuns)")
+                }
+            }
         }
     }
 
@@ -767,6 +815,7 @@ struct ClipBoxCommand {
             "clipbox sync x <bookmarks|likes|all> [--username <handle>] [--media-types videos,photos,animated] [--browser chrome] [--limit <n>|--all] [--dry-run] [--output <folder>] [--json]",
             "clipbox scan instagram saved [--browser chrome] [--profile <name>] [--limit <n>|--all] [--json]",
             "clipbox sync instagram saved [--browser chrome] [--profile <name>] [--limit <n>|--all] [--dry-run] [--output <folder>] [--json]",
+            "clipbox issues [--next | --id <id> | --acknowledge <id> --revision <uuid>] [--json]",
             "clipbox history [--limit <n>] [--json]",
             "clipbox history export <file.{jsonl|csv|xlsx}> [--format <format>] [--json]",
             "clipbox history import <file.{jsonl|csv}> [--format <format>] [--json]",

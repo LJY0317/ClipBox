@@ -44,6 +44,19 @@ For Homebrew-based development:
 brew install yt-dlp gallery-dl ffmpeg
 ```
 
+## Local diagnostics and improvement
+
+ClipBox aggregates privacy-safe, bounded operation evidence locally, with no AI or background monitoring. Use:
+
+```sh
+clipbox issues --json
+clipbox issues --next --json
+clipbox issues --id <id> --json
+clipbox issues --acknowledge <id> --revision <uuid> --json
+```
+
+The next command returns one unreviewed investigation candidate (or JSON `null`). Authentication, environment and external-service problems remain visible in the full report without being treated as confirmed code defects. Acknowledgment marks a specific revision reviewed; recurrence reopens it. The journal stores no private adapter identity, media URLs, account or raw error details. See [evidence-driven improvement](docs/improvement-workflow.md) for the retention policy, targeted verification, and agent resume workflow.
+
 ## Development
 
 ClipBox currently uses Swift Package Manager:

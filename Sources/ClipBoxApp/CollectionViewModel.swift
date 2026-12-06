@@ -636,7 +636,7 @@ final class CollectionViewModel: ObservableObject {
                     try Task.checkCancellation()
                     statusMessage = text("로그인 상태를 확인하는 중…", "Checking sign-in for \(session.displayName)…")
                     let result = try await sessionClient.checkSession(session,
-                        accountName: BuiltInCollection.normalizedAccountName(xAccountName))
+                        accountName: BuiltInCollection.normalizedAccountName(xAccountName), journal: IssueJournal())
                     sessionChecks.append(result)
                     if result.connected { saveConnection(session) }
                 }

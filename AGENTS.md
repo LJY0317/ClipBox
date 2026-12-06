@@ -28,3 +28,11 @@ These rules apply to AI coding agents working on the public ClipBox repository.
 - Add tests for filename normalization, archive identity, import/export, and adapter behavior as those modules are implemented.
 - Public adapter examples must not require personal credentials.
 - Do not add generated downloads, history exports, databases, cookies, logs, or local configuration to Git.
+
+
+## Evidence-driven improvement
+
+- For issue-driven work, start with STATE.md, the relevant current Git changes, and `clipbox issues --next --json` (or the compatible checkout binary). Read the full summary or an exact issue only as needed; no repeated full logs, scans, or live-site requests.
+- Use [docs/improvement-workflow.md](docs/improvement-workflow.md) for the component/test entry points, failure classification, evidence bounds and focused verification. Acknowledge only the reviewed revision with evidence; recurrence reopens it. Do not infer repair from an unrelated successful run.
+- Use existing synthetic fixtures and `tools/check-cli.py` before requesting live authenticated operations. Promote repeated diagnoses into shared typed rules, focused tests, or existing tools only when their demonstrated savings justify the cost. Keep normal runs AI-free and event-driven; do not add raw/private diagnostics or background probes by default.
+- Keep STATE.md limited to current goals, decisions, unfinished work and exact resume points. Actual Git state and test results are authoritative, not old copied summaries.

@@ -75,42 +75,46 @@ public actor ClipBoxService {
         url: String,
         cookiesFromBrowser: BrowserCookieSource? = nil
     ) async throws -> MediaMetadata {
-        try await ytDlp.inspect(url: url, cookiesFromBrowser: cookiesFromBrowser)
+        return try await IssueJournal.observe(journal: IssueJournal(archive: archive), scope: .generic, stage: .inspect) {
+            return try await ytDlp.inspect(url: url, cookiesFromBrowser: cookiesFromBrowser)
+        }
     }
 
     public func inspectLink(
         url: String,
         cookiesFromBrowser: BrowserCookieSource? = nil
     ) async throws -> LinkInspection {
-        if GalleryDlClient.supportsPostURL(url) {
-            let items = try await galleryDl.inspectPost(
-                url: url,
-                cookiesFromBrowser: cookiesFromBrowser
-            )
-            var assets: [LinkDownloadAsset] = []
-            assets.reserveCapacity(items.count)
-            for item in items {
-                let media = Self.mediaMetadata(from: item)
-                assets.append(LinkDownloadAsset(
-                    media: media,
-                    mediaType: item.mediaType,
-                    thumbnailURL: item.thumbnailURL,
-                    alreadyDownloaded: try await archive.downloaded(identity: media.archiveIdentity),
-                    transfer: .direct(item)
-                ))
+        return try await IssueJournal.observe(journal: IssueJournal(archive: archive), scope: .generic, stage: .inspect) {
+            if GalleryDlClient.supportsPostURL(url) {
+                let items = try await galleryDl.inspectPost(
+                    url: url,
+                    cookiesFromBrowser: cookiesFromBrowser
+                )
+                var assets: [LinkDownloadAsset] = []
+                assets.reserveCapacity(items.count)
+                for item in items {
+                    let media = Self.mediaMetadata(from: item)
+                    assets.append(LinkDownloadAsset(
+                        media: media,
+                        mediaType: item.mediaType,
+                        thumbnailURL: item.thumbnailURL,
+                        alreadyDownloaded: try await archive.downloaded(identity: media.archiveIdentity),
+                        transfer: .direct(item)
+                    ))
+                }
+                return LinkInspection(sourceURL: url, assets: assets)
             }
-            return LinkInspection(sourceURL: url, assets: assets)
-        }
 
-        let media = try await ytDlp.inspect(url: url, cookiesFromBrowser: cookiesFromBrowser)
-        let asset = LinkDownloadAsset(
-            media: media,
-            mediaType: .video,
-            thumbnailURL: nil,
-            alreadyDownloaded: try await archive.downloaded(identity: media.archiveIdentity),
-            transfer: .ytDlp(url: url)
-        )
-        return LinkInspection(sourceURL: url, assets: [asset])
+            let media = try await ytDlp.inspect(url: url, cookiesFromBrowser: cookiesFromBrowser)
+            let asset = LinkDownloadAsset(
+                media: media,
+                mediaType: .video,
+                thumbnailURL: nil,
+                alreadyDownloaded: try await archive.downloaded(identity: media.archiveIdentity),
+                transfer: .ytDlp(url: url)
+            )
+            return LinkInspection(sourceURL: url, assets: [asset])
+        }
     }
 
     public func historyCount() async throws -> Int {
@@ -127,46 +131,48 @@ public actor ClipBoxService {
         force: Bool = false,
         cookiesFromBrowser: BrowserCookieSource? = nil
     ) async throws -> DownloadOutcome {
-        let media = try await ytDlp.inspect(
-            url: url,
-            cookiesFromBrowser: cookiesFromBrowser
-        )
-
-        if !force, try await archive.downloaded(identity: media.archiveIdentity) {
-            let previous = try await archive.record(identity: media.archiveIdentity)?.outputPath
-            return .skippedAlreadyArchived(media: media, previousPath: previous)
-        }
-
-        let preferences = (try? ClipBoxPreferencesStore.load()) ?? ClipBoxPreferences()
-        let destination = try ClipBoxPaths.ensureDownloadDirectory(
-            outputDirectory ?? preferences.resolvedOutputDirectory
-        )
-
-        try await archive.record(media: media, status: .downloading)
-        do {
-            let outputPath = try await ytDlp.download(
+        return try await IssueJournal.observe(journal: IssueJournal(archive: archive), scope: .generic, stage: .download) {
+            let media = try await ytDlp.inspect(
                 url: url,
-                outputDirectory: destination,
                 cookiesFromBrowser: cookiesFromBrowser
             )
-            try await archive.record(
-                media: media,
-                status: .downloaded,
-                outputPath: outputPath
+
+            if !force, try await archive.downloaded(identity: media.archiveIdentity) {
+                let previous = try await archive.record(identity: media.archiveIdentity)?.outputPath
+                return .skippedAlreadyArchived(media: media, previousPath: previous)
+            }
+
+            let preferences = (try? ClipBoxPreferencesStore.load()) ?? ClipBoxPreferences()
+            let destination = try ClipBoxPaths.ensureDownloadDirectory(
+                outputDirectory ?? preferences.resolvedOutputDirectory
             )
-            return .downloaded(media: media, outputPath: outputPath)
-        } catch is CancellationError {
-            // yt-dlp keeps its .part file so a later run can resume. Cancellation is
-            // not a failed download. Keep the interrupted record as downloading so a
-            // later run can resume it instead of treating cancellation as completion.
-            throw CancellationError()
-        } catch {
-            try? await archive.record(
-                media: media,
-                status: .failed,
-                error: error.localizedDescription
-            )
-            throw error
+
+            try await archive.record(media: media, status: .downloading)
+            do {
+                let outputPath = try await ytDlp.download(
+                    url: url,
+                    outputDirectory: destination,
+                    cookiesFromBrowser: cookiesFromBrowser
+                )
+                try await archive.record(
+                    media: media,
+                    status: .downloaded,
+                    outputPath: outputPath
+                )
+                return .downloaded(media: media, outputPath: outputPath)
+            } catch is CancellationError {
+                // yt-dlp keeps its .part file so a later run can resume. Cancellation is
+                // not a failed download. Keep the interrupted record as downloading so a
+                // later run can resume it instead of treating cancellation as completion.
+                throw CancellationError()
+            } catch {
+                try? await archive.record(
+                    media: media,
+                    status: .failed,
+                    error: error.localizedDescription
+                )
+                throw error
+            }
         }
     }
 
@@ -176,48 +182,50 @@ public actor ClipBoxService {
         force: Bool = false,
         cookiesFromBrowser: BrowserCookieSource? = nil
     ) async throws -> DownloadOutcome {
-        let media = asset.media
-        if !force, try await archive.downloaded(identity: media.archiveIdentity) {
-            let previous = try await archive.record(identity: media.archiveIdentity)?.outputPath
-            return .skippedAlreadyArchived(media: media, previousPath: previous)
-        }
+        return try await IssueJournal.observe(journal: IssueJournal(archive: archive), scope: .site(asset.media.site), stage: .download) {
+            let media = asset.media
+            if !force, try await archive.downloaded(identity: media.archiveIdentity) {
+                let previous = try await archive.record(identity: media.archiveIdentity)?.outputPath
+                return .skippedAlreadyArchived(media: media, previousPath: previous)
+            }
 
-        let preferences = (try? ClipBoxPreferencesStore.load()) ?? ClipBoxPreferences()
-        let destination = try ClipBoxPaths.ensureDownloadDirectory(
-            outputDirectory ?? preferences.resolvedOutputDirectory
-        )
-        try await archive.record(media: media, status: .downloading)
+            let preferences = (try? ClipBoxPreferencesStore.load()) ?? ClipBoxPreferences()
+            let destination = try ClipBoxPaths.ensureDownloadDirectory(
+                outputDirectory ?? preferences.resolvedOutputDirectory
+            )
+            try await archive.record(media: media, status: .downloading)
 
-        do {
-            let outputPath: String
-            switch asset.transfer {
-            case .ytDlp(let url):
-                outputPath = try await ytDlp.download(
-                    url: url,
-                    outputDirectory: destination,
-                    cookiesFromBrowser: cookiesFromBrowser
-                )
-            case .direct(let item):
-                do {
-                    outputPath = try await directDownloader.download(item: item, outputDirectory: destination)
-                } catch DirectMediaDownloaderError.httpStatus(let status) where [401, 403, 404, 410].contains(status) {
-                    let refreshed = try await galleryDl.inspectPost(
-                        url: item.sourceURL,
+            do {
+                let outputPath: String
+                switch asset.transfer {
+                case .ytDlp(let url):
+                    outputPath = try await ytDlp.download(
+                        url: url,
+                        outputDirectory: destination,
                         cookiesFromBrowser: cookiesFromBrowser
                     )
-                    guard let refreshedItem = refreshed.first(where: { $0.mediaID == item.mediaID }) else {
-                        throw DirectMediaDownloaderError.httpStatus(status)
+                case .direct(let item):
+                    do {
+                        outputPath = try await directDownloader.download(item: item, outputDirectory: destination)
+                    } catch DirectMediaDownloaderError.httpStatus(let status) where [401, 403, 404, 410].contains(status) {
+                        let refreshed = try await galleryDl.inspectPost(
+                            url: item.sourceURL,
+                            cookiesFromBrowser: cookiesFromBrowser
+                        )
+                        guard let refreshedItem = refreshed.first(where: { $0.mediaID == item.mediaID }) else {
+                            throw DirectMediaDownloaderError.httpStatus(status)
+                        }
+                        outputPath = try await directDownloader.download(item: refreshedItem, outputDirectory: destination)
                     }
-                    outputPath = try await directDownloader.download(item: refreshedItem, outputDirectory: destination)
                 }
+                try await archive.record(media: media, status: .downloaded, outputPath: outputPath)
+                return .downloaded(media: media, outputPath: outputPath)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try? await archive.record(media: media, status: .failed, error: error.localizedDescription)
+                throw error
             }
-            try await archive.record(media: media, status: .downloaded, outputPath: outputPath)
-            return .downloaded(media: media, outputPath: outputPath)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            try? await archive.record(media: media, status: .failed, error: error.localizedDescription)
-            throw error
         }
     }
 

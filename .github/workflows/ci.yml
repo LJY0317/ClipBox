@@ -15,5 +15,7 @@ jobs:
         run: swift build
       - name: Swift tests
         run: swift test
+      - name: CLI contracts
+        run: python3 tools/check-cli.py "$(swift build --show-bin-path)/clipbox"
       - name: Privacy tool syntax
         run: python3 -m py_compile tools/privacy_check.py

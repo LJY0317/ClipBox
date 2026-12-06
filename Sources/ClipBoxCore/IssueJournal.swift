@@ -1,0 +1,357 @@
+import Darwin
+import Foundation
+
+// The journal accepts only finite, public categories. Never add arbitrary strings
+// from URLs, adapters, error messages, browser profiles or subprocess output.
+public enum IssueScope: String, Codable, Sendable {
+    case youtube, twitter, instagram, privateAdapter, generic
+
+    static func site(_ site: String) -> Self {
+        switch site {
+        case "youtube": .youtube
+        case "twitter", "x": .twitter
+        case "instagram": .instagram
+        default: site.hasPrefix("custom:") ? .privateAdapter : .generic
+        }
+    }
+
+    static func sites(_ sites: [String]) -> Self {
+        let scopes = Set(sites.map(Self.site))
+        return scopes.count == 1 ? (scopes.first ?? .generic) : .generic
+    }
+}
+
+public enum IssueStage: String, Codable, Sendable {
+    case inspect, scan, sync, download, session, doctor
+}
+
+public enum IssueComponent: String, Codable, Sendable {
+    case ytDlp, galleryDl, directMedia, privateAdapter, archive, process, session, core
+}
+
+public enum IssueDisposition: String, Codable, Sendable {
+    case investigate, environment, external, userAction
+}
+
+public enum IssueKind: String, Codable, Sendable {
+    case malformedResponse, protocolMismatch, archiveFailure, missingMediaURL
+    case runtimeFailure, timeout, outputLimit, unknownFailure, httpOther
+    case missingDependency, configuration, permission, authentication, accountMismatch
+    case rateLimited, securityChallenge, accessDenied, httpUnavailable, httpServer
+
+    public var disposition: IssueDisposition {
+        switch self {
+        case .missingDependency, .configuration, .permission: .environment
+        case .authentication, .accountMismatch, .securityChallenge: .userAction
+        case .rateLimited, .accessDenied, .httpUnavailable, .httpServer: .external
+        default: .investigate
+        }
+    }
+}
+
+struct IssueKey: Codable, Hashable, Sendable {
+    let scope: IssueScope
+    let stage: IssueStage
+    let component: IssueComponent
+    let kind: IssueKind
+
+    var id: String { [scope.rawValue, stage.rawValue, component.rawValue, kind.rawValue].joined(separator: ".") }
+
+    static func classify(_ error: Error, scope: IssueScope, stage: IssueStage) -> Self? {
+        // Expected lifecycle outcomes are not defects, nor are unattempted items.
+        if error is CancellationError || error is XWorkCoordinatorError
+            || error is CollectionWorkCoordinatorError || error is CollectionPreviewError { return nil }
+        let classification: (IssueComponent, IssueKind)
+        switch error {
+        case let error as GalleryDlError:
+            switch error {
+            case .unavailable: classification = (.galleryDl, .missingDependency)
+            case .unsupportedCollection, .missingAccountName, .unsupportedSession: classification = (.galleryDl, .configuration)
+            case .authenticationRequired, .sessionExpired: classification = (.galleryDl, .authentication)
+            case .browserCookieAccessFailed(_, let reason):
+                classification = (.galleryDl, reason == "permissionDenied" ? .permission : reason == "unsupportedFormat" ? .malformedResponse : .configuration)
+            case .rateLimited: classification = (.galleryDl, .rateLimited)
+            case .securityChallenge: classification = (.galleryDl, .securityChallenge)
+            case .accessDenied: classification = (.galleryDl, .accessDenied)
+            case .malformedOutput: classification = (.galleryDl, .malformedResponse)
+            case .scanFailed: classification = (.galleryDl, .runtimeFailure)
+            }
+        case let error as YtDlpError:
+            switch error {
+            case .unavailable: classification = (.ytDlp, .missingDependency)
+            case .malformedMetadata: classification = (.ytDlp, .malformedResponse)
+            case .inspectionFailed, .downloadFailed: classification = (.ytDlp, .runtimeFailure)
+            }
+        case let error as DirectMediaDownloaderError:
+            switch error {
+            case .unavailable: classification = (.directMedia, .missingDependency)
+            case .missingDirectURL: classification = (.directMedia, .missingMediaURL)
+            case .httpStatus(let status):
+                let kind: IssueKind
+                switch status {
+                case 401, 403: kind = .accessDenied
+                case 404, 410: kind = .httpUnavailable
+                case 429: kind = .rateLimited
+                case 500...599: kind = .httpServer
+                default: kind = .httpOther
+                }
+                classification = (.directMedia, kind)
+            case .downloadFailed: classification = (.directMedia, .runtimeFailure)
+            }
+        case let error as PrivateAdapterError:
+            switch error {
+            case .invalidID, .alreadyExists, .notFound, .invalidManifest, .unsafeExecutablePath,
+                 .executableUnavailable, .collectionNotDeclared: classification = (.privateAdapter, .configuration)
+            case .unsupportedProtocol: classification = (.privateAdapter, .protocolMismatch)
+            case .malformedResponse: classification = (.privateAdapter, .malformedResponse)
+            case .runtimeFailed: classification = (.privateAdapter, .runtimeFailure)
+            }
+        case is ArchiveStoreError: classification = (.archive, .archiveFailure)
+        case let error as ProcessRunnerError:
+            switch error {
+            case .launchFailed: classification = (.process, .configuration)
+            case .timedOut: classification = (.process, .timeout)
+            case .outputLimitExceeded: classification = (.process, .outputLimit)
+            }
+        default:
+            let value = error as NSError
+            let permission = (value.domain == NSPOSIXErrorDomain && [Int(EACCES), Int(EPERM)].contains(value.code))
+                || (value.domain == NSCocoaErrorDomain && [CocoaError.fileReadNoPermission.rawValue, CocoaError.fileWriteNoPermission.rawValue].contains(value.code))
+            classification = (.core, permission ? .permission : .unknownFailure)
+        }
+        return Self(scope: scope, stage: stage, component: classification.0, kind: classification.1)
+    }
+}
+
+public struct ImprovementIssue: Codable, Sendable {
+    public let id: String
+    public let scope: IssueScope
+    public let stage: IssueStage
+    public let component: IssueComponent
+    public let kind: IssueKind
+    public let disposition: IssueDisposition
+    public let firstSeen: Date
+    public var lastSeen: Date
+    public var occurrences: Int
+    public var affectedRuns: Int
+    public var revision: UUID
+    public var reviewed: Bool
+}
+
+public struct IssueReport: Codable, Sendable {
+    public let issues: [ImprovementIssue]
+    public let operations: [OperationObservation]
+}
+
+public struct OperationObservation: Codable, Sendable {
+    public let scope: IssueScope
+    public let stage: IssueStage
+    public var lastSeen: Date
+    public var completedRuns: Int
+    public var failedRuns: Int
+    public var interruptedRuns: Int
+    public var totalCompletedSeconds: Double
+}
+
+private struct JournalContents: Codable {
+    var version = 1
+    var issues: [ImprovementIssue] = []
+    var operations: [OperationObservation] = []
+}
+
+public enum IssueJournalError: Error, LocalizedError {
+    case inaccessible, unsupportedFormat, notFound, staleRevision
+
+    public var errorDescription: String? {
+        switch self {
+        case .inaccessible: "ClipBox's local diagnostic journal could not be accessed."
+        case .unsupportedFormat: "ClipBox's local diagnostic journal is unreadable or uses an unsupported format."
+        case .notFound: "No retained issue has that ID."
+        case .staleRevision: "The issue changed since it was read. Review its newest evidence before acknowledging it."
+        }
+    }
+}
+
+private final class IssueRun: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counts: [IssueKey: Int] = [:]
+    private var interrupted = false
+    private var ignored = false
+    func add(_ key: IssueKey) { lock.withLock { counts[key, default: 0] += 1 } }
+    func stop() { lock.withLock { interrupted = true } }
+    func ignore() { lock.withLock { ignored = true } }
+    func snapshot() -> ([IssueKey: Int], Bool, Bool) { lock.withLock { (counts, interrupted, ignored) } }
+}
+
+/// Local, bounded aggregate evidence. No raw logs, media identifiers, paths or
+/// subprocess messages. A run is the outermost observed core operation; nested
+/// services share its collector, so one partial sync can report many failures
+/// without storing a row or performing a disk write for every item.
+public struct IssueJournal: Sendable {
+    public let directory: URL
+    static let retention: TimeInterval = 30 * 24 * 60 * 60
+    static let maximumIssues = 128
+    static let maximumBytes = 256 * 1024
+    @TaskLocal private static var active: IssueRun?
+
+    public init(directory: URL = ClipBoxPaths.archiveDatabaseURL.deletingLastPathComponent().appendingPathComponent("diagnostics", isDirectory: true)) {
+        self.directory = directory
+    }
+
+    init(archive: ArchiveStore) {
+        self.init(directory: archive.databaseURL.deletingLastPathComponent().appendingPathComponent("diagnostics", isDirectory: true))
+    }
+
+    static func record(_ error: Error, scope: IssueScope, stage: IssueStage) {
+        if let key = IssueKey.classify(error, scope: scope, stage: stage) { active?.add(key) }
+    }
+
+    static func record(scope: IssueScope, stage: IssueStage, component: IssueComponent, kind: IssueKind) {
+        active?.add(IssueKey(scope: scope, stage: stage, component: component, kind: kind))
+    }
+
+    static func interrupt() { active?.stop() }
+    static func ignore() { active?.ignore() }
+
+    static func observe<T: Sendable>(
+        journal: Self, scope: IssueScope, stage: IssueStage,
+        isolation: isolated (any Actor)? = #isolation,
+        _ operation: () async throws -> T
+    ) async rethrows -> T {
+        if active != nil { return try await operation() }
+        let run = IssueRun()
+        let start = ContinuousClock.now
+        return try await $active.withValue(run, operation: {
+            defer {
+                let duration = start.duration(to: .now).components
+                let seconds = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+                let (counts, interrupted, ignored) = run.snapshot()
+                // Diagnosis is auxiliary: a storage problem must not change the
+                // download outcome or cause a repeat of a completed side effect.
+                if !ignored || !counts.isEmpty {
+                    try? journal.persist(scope: scope, stage: stage, counts: counts, interrupted: interrupted, seconds: seconds)
+                }
+            }
+            do {
+                return try await operation()
+            } catch {
+                if let key = IssueKey.classify(error, scope: scope, stage: stage) { run.add(key) }
+                else { run.stop() }
+                throw error
+            }
+        }, isolation: isolation)
+    }
+
+    public func report(now: Date = Date()) throws -> IssueReport {
+        try access(now: now) { state in
+            IssueReport(issues: Self.sorted(state.issues), operations: state.operations.sorted {
+                ($0.scope.rawValue, $0.stage.rawValue) < ($1.scope.rawValue, $1.stage.rawValue)
+            })
+        }
+    }
+
+    public func next(now: Date = Date()) throws -> ImprovementIssue? {
+        try report(now: now).issues.first { !$0.reviewed && $0.disposition == .investigate }
+    }
+
+    public func acknowledge(id: String, revision: UUID, now: Date = Date()) throws -> ImprovementIssue {
+        try access(now: now) { state in
+            guard let index = state.issues.firstIndex(where: { $0.id == id }) else { throw IssueJournalError.notFound }
+            guard state.issues[index].revision == revision else { throw IssueJournalError.staleRevision }
+            state.issues[index].reviewed = true
+            return state.issues[index]
+        }
+    }
+
+    // Internal for deterministic tests, including timestamps and cross-instance
+    // updates. Counts are bounded by finite keys; the journal is not an event log.
+    func persist(scope: IssueScope, stage: IssueStage, counts: [IssueKey: Int],
+                 interrupted: Bool, seconds: Double, now: Date = Date()) throws {
+        try access(now: now) { state in
+            for (key, count) in counts where count > 0 {
+                if let i = state.issues.firstIndex(where: { $0.id == key.id }) {
+                    state.issues[i].lastSeen = now
+                    state.issues[i].occurrences += count
+                    state.issues[i].affectedRuns += 1
+                    state.issues[i].revision = UUID()
+                    state.issues[i].reviewed = false
+                } else {
+                    state.issues.append(ImprovementIssue(id: key.id, scope: key.scope, stage: key.stage,
+                        component: key.component, kind: key.kind, disposition: key.kind.disposition,
+                        firstSeen: now, lastSeen: now, occurrences: count, affectedRuns: 1,
+                        revision: UUID(), reviewed: false))
+                }
+            }
+            if state.issues.count > Self.maximumIssues {
+                // Retain newest evidence; avoid indefinite growth.
+                state.issues = Array(state.issues.sorted { $0.lastSeen > $1.lastSeen }.prefix(Self.maximumIssues))
+            }
+            let index: Int
+            if let existing = state.operations.firstIndex(where: { $0.scope == scope && $0.stage == stage }) {
+                index = existing
+            } else {
+                index = state.operations.count
+                state.operations.append(OperationObservation(scope: scope, stage: stage, lastSeen: now,
+                    completedRuns: 0, failedRuns: 0, interruptedRuns: 0, totalCompletedSeconds: 0))
+            }
+            state.operations[index].lastSeen = now
+            if !counts.isEmpty {
+                state.operations[index].failedRuns += 1
+            } else if interrupted {
+                state.operations[index].interruptedRuns += 1
+            } else {
+                state.operations[index].completedRuns += 1
+                state.operations[index].totalCompletedSeconds += seconds
+            }
+        }
+    }
+
+    private static func sorted(_ issues: [ImprovementIssue]) -> [ImprovementIssue] {
+        issues.sorted {
+            if $0.reviewed != $1.reviewed { return !$0.reviewed }
+            if ($0.disposition == .investigate) != ($1.disposition == .investigate) { return $0.disposition == .investigate }
+            if $0.affectedRuns != $1.affectedRuns { return $0.affectedRuns > $1.affectedRuns }
+            if $0.lastSeen != $1.lastSeen { return $0.lastSeen > $1.lastSeen }
+            return $0.id < $1.id
+        }
+    }
+
+    private func access<T>(now: Date, _ body: (inout JournalContents) throws -> T) throws -> T {
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = open(directory.appendingPathComponent("issues.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw IssueJournalError.inaccessible }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw IssueJournalError.inaccessible }
+        defer { _ = flock(fd, LOCK_UN) }
+        let url = directory.appendingPathComponent("issues.json")
+        var state = JournalContents()
+        let previous: Data?
+        if manager.fileExists(atPath: url.path) {
+            let attrs = try manager.attributesOfItem(atPath: url.path)
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  (attrs[.size] as? NSNumber)?.intValue ?? Int.max <= Self.maximumBytes else {
+                throw IssueJournalError.unsupportedFormat
+            }
+            let data = try Data(contentsOf: url)
+            guard let decoded = try? JSONDecoder().decode(JournalContents.self, from: data), decoded.version == 1 else {
+                throw IssueJournalError.unsupportedFormat
+            }
+            state = decoded
+            previous = data
+        } else { previous = nil }
+        let cutoff = now.addingTimeInterval(-Self.retention)
+        state.issues.removeAll { $0.lastSeen < cutoff }
+        state.operations.removeAll { $0.lastSeen < cutoff }
+        let result = try body(&state)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(state)
+        guard data.count <= Self.maximumBytes else { throw IssueJournalError.unsupportedFormat }
+        if data != previous, previous != nil || !state.issues.isEmpty || !state.operations.isEmpty {
+            try data.write(to: url, options: .atomic)
+            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+        return result
+    }
+}

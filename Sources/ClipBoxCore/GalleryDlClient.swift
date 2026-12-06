@@ -837,7 +837,30 @@ public actor GalleryDlClient {
             || message.contains("accounts/login")
     }
 
-    public func checkSession(_ session: BrowserSession, accountName: String? = nil) async throws -> BrowserSessionCheck {
+    /// Explicit user/agent checks are observed; internal identity checks remain
+    /// part of the enclosing collection operation and are not counted twice.
+    public func checkSession(_ session: BrowserSession, accountName: String? = nil,
+                             journal: IssueJournal? = nil) async throws -> BrowserSessionCheck {
+        guard let journal else {
+            return try await checkSessionImpl(session, accountName: accountName, observeFailure: false)
+        }
+        return try await IssueJournal.observe(journal: journal, scope: .twitter, stage: .session) {
+            let result = try await checkSessionImpl(session, accountName: accountName, observeFailure: true)
+            if !result.connected && result.failureKind != .runtimeError {
+                let kind: IssueKind
+                switch result.failureKind {
+                case .noAuthentication: kind = .authentication
+                case .accountMismatch: kind = .accountMismatch
+                case .runtimeError: kind = .runtimeFailure
+                case nil: kind = .configuration
+                }
+                IssueJournal.record(scope: .twitter, stage: .session, component: .session, kind: kind)
+            }
+            return result
+        }
+    }
+
+    private func checkSessionImpl(_ session: BrowserSession, accountName: String?, observeFailure: Bool) async throws -> BrowserSessionCheck {
         guard let executableURL else { throw GalleryDlError.unavailable }
         let interpreter = GalleryBridge.interpreter(for: executableURL)
         guard let interpreter else {
@@ -903,6 +926,7 @@ public actor GalleryDlClient {
             )
         } catch is CancellationError { throw CancellationError() }
         catch {
+            if observeFailure { IssueJournal.record(error, scope: .twitter, stage: .session) }
             return BrowserSessionCheck(
                 session: session,
                 connected: false,

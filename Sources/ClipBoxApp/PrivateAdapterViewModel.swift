@@ -112,7 +112,7 @@ final class PrivateAdapterViewModel: ObservableObject {
         errorMessage = nil
         Task {
             do {
-                let response = try await manager.doctor(id: id)
+                let response = try await manager.observedDoctor(id: id)
                 statusMessage = response.message ?? (response.ok
                     ? text("연결을 사용할 수 있습니다.", "Connection is ready.")
                     : text("연결에 문제가 있습니다.", "There's a problem with this connection."))

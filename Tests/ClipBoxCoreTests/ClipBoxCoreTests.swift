@@ -359,6 +359,14 @@ final class ClipBoxCoreTests: XCTestCase {
         XCTAssertEqual(partial.failed, 1)
         XCTAssertEqual(partial.failures.first?.mediaID, "retry-bad")
         XCTAssertEqual(partial.failures.first?.sourceURL, "https://www.youtube.com/watch?v=retry-bad")
+        let journal = IssueJournal(archive: store)
+        let observed = try journal.report()
+        XCTAssertEqual(observed.issues.count, 1)
+        XCTAssertEqual(observed.issues.first?.scope, .youtube)
+        XCTAssertEqual(observed.issues.first?.stage, .download)
+        XCTAssertEqual(observed.issues.first?.occurrences, 1)
+        XCTAssertEqual(observed.issues.first?.affectedRuns, 1)
+        XCTAssertEqual(observed.operations.first?.failedRuns, 1)
 
         try "success".write(to: state, atomically: true, encoding: .utf8)
         let retried = try await service.retryFailures(
@@ -368,6 +376,10 @@ final class ClipBoxCoreTests: XCTestCase {
         XCTAssertEqual(retried.failed, 0)
         let retriedCount = try await store.count()
         XCTAssertEqual(retriedCount, 2)
+        // A successful unrelated/later run cannot prove an earlier defect fixed.
+        let afterRetry = try journal.report()
+        XCTAssertEqual(afterRetry.issues.first?.occurrences, 1)
+        XCTAssertEqual(afterRetry.operations.first?.completedRuns, 1)
     }
 
     func testXRefreshRateLimitStopsBeforeNextMediaRequest() async throws {
@@ -408,6 +420,13 @@ final class ClipBoxCoreTests: XCTestCase {
         XCTAssertNotNil(result.stoppedReason)
         let callCount = (try? String(contentsOf: calls, encoding: .utf8))?.split(separator: "\n").count ?? 0
         XCTAssertEqual(callCount, 1)
+        let journal = IssueJournal(archive: store)
+        let observed = try journal.report()
+        XCTAssertEqual(observed.issues.count, 1)
+        XCTAssertEqual(observed.issues.first?.kind, .rateLimited)
+        XCTAssertEqual(observed.issues.first?.occurrences, 1)
+        XCTAssertEqual(observed.issues.first?.disposition, .external)
+        XCTAssertNil(try journal.next())
         XCTAssertGreaterThan(XWorkCoordinator.cooldownRemaining(
             scope: XWorkScope(session: BrowserSession(browser: .chrome)), directory: coord) ?? 0, 0)
     }
@@ -515,6 +534,9 @@ final class ClipBoxCoreTests: XCTestCase {
         XCTAssertEqual(result.stoppedReason, "Cancelled")
         XCTAssertEqual(result.remaining, 3)
         XCTAssertEqual(result.failures.map(\.mediaID), failures.map(\.mediaID))
+        let observed = try IssueJournal(archive: store).report()
+        XCTAssertTrue(observed.issues.isEmpty)
+        XCTAssertEqual(observed.operations.first?.interruptedRuns, 1)
     }
 
     func testPortableBackupRestoresHistoryIntoAnotherDatabaseByMerge() async throws {
