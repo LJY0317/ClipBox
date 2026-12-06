@@ -18,6 +18,9 @@ remove_cli_link_if_owned() {
 remove_cli_link_if_owned /opt/homebrew/bin/clipbox
 remove_cli_link_if_owned /usr/local/bin/clipbox
 remove_cli_link_if_owned "$HOME/.local/bin/clipbox"
+if [ -n "${CLIPBOX_CLI_BIN_DIR:-}" ]; then
+    remove_cli_link_if_owned "$CLIPBOX_CLI_BIN_DIR/clipbox"
+fi
 
 if [ -d "$app_destination" ]; then
     plist="$app_destination/Contents/Info.plist"

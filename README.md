@@ -117,7 +117,7 @@ The installer puts a native app at `~/Applications/ClipBox.app` and a persistent
 
 If `CLIPBOX_CODESIGN_IDENTITY` is explicitly set, packaging requires that identity to exist and fails instead of silently falling back to ad-hoc signing.
 
-`tools/uninstall-dev.sh` removes only that development app/CLI installation; it deliberately preserves archive history, preferences, backups, and private adapters.
+`tools/uninstall-dev.sh` removes only that development app/CLI installation; it deliberately preserves archive history, preferences, backups, and private adapters. If installation used custom `CLIPBOX_APP_INSTALL_DIR` or `CLIPBOX_CLI_BIN_DIR` values, supply the same values when uninstalling. The installer stages and verifies the replacement app before changing the current installation and attempts to restore the previous app and CLI if replacement fails.
 
 For isolated development/automation runs, `CLIPBOX_DATA_DIR` and `CLIPBOX_DOWNLOAD_DIR` can redirect runtime state and downloaded files without changing the normal macOS locations. `CLIPBOX_YTDLP_PATH`, `CLIPBOX_GALLERYDL_PATH`, `CLIPBOX_FFMPEG_PATH`, and `CLIPBOX_CURL_PATH` can inject explicit executable paths for testing or future application packaging.
 
