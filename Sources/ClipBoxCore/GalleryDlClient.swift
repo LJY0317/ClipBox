@@ -62,6 +62,84 @@ public struct XCollectionPageResult: Sendable {
     public let diagnostics: [CollectionDiagnostic]
 }
 
+/// Identity proof travels only in the private process-control channel.
+private struct XBrowserIdentityProof: Decodable {
+    let connected: Bool
+    let cookieUserID: String?
+    let serverUserID: String?
+    let handle: String?
+    let serverVerified: Bool
+
+    var verifiedOwnerID: String? {
+        guard connected, serverVerified, let serverUserID, !serverUserID.isEmpty,
+              serverUserID == cookieUserID else { return nil }
+        return serverUserID
+    }
+}
+
+/// Keeps the existing verified-owner lock across the combined identity/list
+/// process and the parent's result handling. A denial never starts listing.
+final class XPreviewIdentityGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let session: BrowserSession
+    private let accountName: String?
+    private let directory: URL?
+    private var owner: String?
+    private var lease: XWorkLease?
+    private var approved = false
+    private var denial: (any Error)?
+
+    init(session: BrowserSession, accountName: String?, directory: URL?) {
+        self.session = session
+        self.accountName = BuiltInCollection.normalizedAccountName(accountName)
+        self.directory = directory
+    }
+
+    var ownerID: String? { lock.withLock { owner } }
+
+    func reply(_ text: String) -> Data {
+        lock.withLock {
+            do {
+                guard !approved, denial == nil, let data = text.data(using: .utf8),
+                      let proof = try? JSONDecoder().decode(XBrowserIdentityProof.self, from: data) else {
+                    throw GalleryDlError.malformedOutput("invalid identity proof")
+                }
+                guard proof.connected else {
+                    throw GalleryDlError.authenticationRequired(session.browser)
+                }
+                // Like the existing checker, an unverified login may be used
+                // for read-only preview, never for membership/download changes.
+                owner = proof.verifiedOwnerID
+                if let owner {
+                    if let accountName, let handle = proof.handle,
+                       accountName.caseInsensitiveCompare(handle) != .orderedSame {
+                        throw GalleryDlError.scanFailed("The selected browser is signed in to a different X account.")
+                    }
+                    let scope = XWorkScope(ownerID: owner, session: session)
+                    if let directory { lease = try XWorkCoordinator.acquire(scope: scope, directory: directory) }
+                    else { lease = try XWorkCoordinator.acquire(scope: scope) }
+                }
+                approved = true
+                return Data("proceed\n".utf8)
+            } catch {
+                denial = error
+                return Data("stop\n".utf8)
+            }
+        }
+    }
+
+    func checkDenial() throws {
+        try lock.withLock { if let denial { throw denial } }
+    }
+
+    func requireApproval() throws {
+        try lock.withLock {
+            if let denial { throw denial }
+            guard approved else { throw GalleryDlError.malformedOutput("missing identity approval") }
+        }
+    }
+}
+
 public actor GalleryDlClient {
     private let executableURL: URL?
     public private(set) var lastDiagnostics: [CollectionDiagnostic] = []
@@ -258,6 +336,7 @@ public actor GalleryDlClient {
             arguments: interpreter == nil ? arguments : ["-c", GalleryBridge.script, safariStore ?? ""] + arguments,
             timeout: limit == nil ? 21_600 : 300
         )
+        IssueJournal.recordAuth(GalleryBridge.authObservation(result.stderr))
         if let failure = Self.classifyError(result.stderr, browser: cookiesFromBrowser),
            case .browserCookieAccessFailed = failure {
             throw failure
@@ -327,6 +406,7 @@ public actor GalleryDlClient {
             arguments: interpreter == nil ? arguments : ["-c", GalleryBridge.script, safariStore ?? ""] + arguments,
             timeout: limit == nil ? 21600 : 300
         )
+        IssueJournal.recordAuth(GalleryBridge.authObservation(result.stderr))
         lastDiagnostics = GalleryBridge.diagnostics(result.stderr)
         // gallery-dl can swallow cookie reader errors and report AuthRequired in JSON.
         // Classify stderr even when its process exit status is zero.
@@ -364,6 +444,20 @@ public actor GalleryDlClient {
         continuations: [BuiltInCollection: String] = [:], pageSize: Int = 50,
         expectedOwnerID: String? = nil
     ) async throws -> XCollectionPageResult {
+        try await scanCollectionPage(collections, accountName: accountName,
+            cookiesFromBrowser: cookiesFromBrowser, browserProfile: browserProfile,
+            browserContainer: browserContainer, mediaTypes: mediaTypes,
+            continuations: continuations, pageSize: pageSize, expectedOwnerID: expectedOwnerID,
+            identityGate: nil)
+    }
+
+    func scanCollectionPage(
+        _ collections: [BuiltInCollection], accountName: String? = nil,
+        cookiesFromBrowser: BrowserCookieSource, browserProfile: String? = nil,
+        browserContainer: String? = nil, mediaTypes: MediaTypeSelection = .defaultSelection,
+        continuations: [BuiltInCollection: String] = [:], pageSize: Int = 50,
+        expectedOwnerID: String? = nil, identityGate: XPreviewIdentityGate?
+    ) async throws -> XCollectionPageResult {
         guard let executableURL else { throw GalleryDlError.unavailable }
         guard !collections.isEmpty else { return XCollectionPageResult(items: [:], continuations: [:], diagnostics: []) }
         guard let interpreter = GalleryBridge.interpreter(for: executableURL) else {
@@ -398,13 +492,31 @@ public actor GalleryDlClient {
         }
         var bridgeInput: [String: Any] = ["pageMode": true, "cursors": cursorPayload]
         if let expectedOwnerID { bridgeInput["expectedOwnerID"] = expectedOwnerID }
-        let input = try JSONSerialization.data(withJSONObject: bridgeInput, options: [])
+        if identityGate != nil {
+            let option = try session.galleryCookieOption()
+            let prefix = "extractor.twitter.cookies="
+            guard option.hasPrefix(prefix),
+                  let specification = try JSONSerialization.jsonObject(
+                    with: Data(option.dropFirst(prefix.count).utf8)) as? [Any] else {
+                throw GalleryDlError.malformedOutput("invalid browser specification")
+            }
+            bridgeInput["verifyOwner"] = true
+            bridgeInput["cookieSpec"] = specification
+        }
+        var input = try JSONSerialization.data(withJSONObject: bridgeInput, options: [])
+        input.append(10)
+        let exchange = identityGate.map { gate in
+            ProcessExchange(prefix: "CLIPBOX_IDENTITY ", reply: { gate.reply($0) })
+        }
         let result = try await ProcessRunner.runAsync(
             executable: interpreter,
-            arguments: ["-c", GalleryBridge.script, safariStore ?? ""] + arguments,
+            arguments: ["-c", identityGate == nil ? GalleryBridge.script : GalleryBridge.verifiedPageScript, safariStore ?? ""] + arguments,
             standardInput: input,
-            timeout: 120
+            timeout: identityGate == nil ? 120 : 180,
+            exchange: exchange
         )
+        IssueJournal.recordAuth(GalleryBridge.authObservation(result.stderr))
+        try identityGate?.checkDenial()
         let diagnostics = GalleryBridge.diagnostics(result.stderr)
         lastDiagnostics = diagnostics
         let pageStates = GalleryBridge.pageStates(result.stderr)
@@ -418,6 +530,7 @@ public actor GalleryDlClient {
             if let failure = Self.classifyError(safeStderr, browser: cookiesFromBrowser) { throw failure }
             throw GalleryDlError.scanFailed("The extraction tool failed while loading the next X page.")
         }
+        try identityGate?.requireApproval()
         let frames = try Self.jsonFrames(result.stdout)
         guard frames.count == collections.count else {
             throw GalleryDlError.malformedOutput("paged response count does not match requested collections")
@@ -816,6 +929,7 @@ public actor GalleryDlClient {
         let result = try await ProcessRunner.runAsync(executable: interpreter ?? executableURL,
             arguments: interpreter == nil ? arguments : ["-c", GalleryBridge.script, safariStore ?? ""] + arguments,
             timeout: 90)
+        IssueJournal.recordAuth(GalleryBridge.authObservation(result.stderr))
         guard result.exitCode == 0 else {
             if !isInstagram, let failure = Self.classifyError(result.stderr, browser: session.browser) { throw failure }
             return nil
@@ -877,19 +991,22 @@ public actor GalleryDlClient {
         do {
             let result = try await ProcessRunner.runAsync(executable: interpreter,
                 arguments: ["-c", GalleryBridge.identityScript, safariStore ?? "", specification], timeout: 60)
+            IssueJournal.recordAuth(GalleryBridge.authObservation(result.stderr))
             guard result.exitCode == 0 else {
                 if let failure = Self.classifyError(result.stderr, browser: session.browser) { throw failure }
                 throw GalleryDlError.scanFailed("The X identity check failed without exposing authentication details.")
             }
-            guard let data = result.stdout.data(using: .utf8),
-                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard let data = result.stdout.data(using: .utf8) else {
                 throw GalleryDlError.malformedOutput("identity response was not valid JSON")
             }
-            let connected = (json["connected"] as? Bool) == true
-            let cookieID = Self.string(json["cookieUserID"])
-            let serverID = Self.string(json["serverUserID"])
-            let handle = Self.string(json["handle"])
-            let verified = (json["serverVerified"] as? Bool) == true && serverID != nil
+            guard let proof = try? JSONDecoder().decode(XBrowserIdentityProof.self, from: data) else {
+                throw GalleryDlError.malformedOutput("identity response was not valid JSON")
+            }
+            let connected = proof.connected
+            let cookieID = proof.cookieUserID
+            let serverID = proof.verifiedOwnerID
+            let handle = proof.handle
+            let verified = serverID != nil
             let identity: XSessionIdentity?
             if verified, let serverID {
                 identity = XSessionIdentity(userID: serverID, handle: handle, evidence: .serverVerified)

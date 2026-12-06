@@ -38,6 +38,14 @@ enum GalleryBridge {
         return URL(fileURLWithPath: path)
     }
 
+    static func authObservation(_ stderr: String) -> BrowserAuthSample? {
+        let lines = stderr.split(separator: "\n").filter { $0.hasPrefix("CLIPBOX_AUTH ") }
+        guard lines.count == 1, let line = lines.first,
+              let sample = try? JSONDecoder().decode(BrowserAuthSample.self, from: Data(line.dropFirst(13).utf8)),
+              sample.isValid else { return nil }
+        return sample
+    }
+
     static func diagnostics(_ stderr: String) -> [CollectionDiagnostic] {
         stderr.split(separator: "\n").compactMap { line in
             guard line.hasPrefix("CLIPBOX_SCAN ") else { return nil }
@@ -59,13 +67,42 @@ enum GalleryBridge {
 
     static func stderrWithoutPrivatePageState(_ stderr: String) -> String {
         stderr.split(separator: "\n", omittingEmptySubsequences: false)
-            .filter { !$0.hasPrefix("CLIPBOX_PAGESTATE ") }
+            .filter { !$0.hasPrefix("CLIPBOX_PAGESTATE ") && !$0.hasPrefix("CLIPBOX_IDENTITY ") }
             .joined(separator: "\n")
     }
 
     // Runs in the installed gallery-dl interpreter. Its internal hooks are isolated here;
     // X endpoints and pagination remain owned by gallery-dl. No persistent cookie cache.
-    static let script = #"""
+    // Count only browser-loader/keychain call boundaries, never arguments or
+    // returned values. Optional upstream hooks may be unavailable on some versions.
+    private static let authPrelude = #"""
+import atexit, json, sys, time
+from gallery_dl import cookies
+
+auth_counts = dict(cookieLoads=0, cookieLoadSeconds=0.0)
+def observe_auth(name, count_key, seconds_key):
+    original = getattr(cookies, name, None)
+    if not callable(original):
+        return
+    auth_counts[count_key] = 0
+    auth_counts[seconds_key] = 0.0
+    def observed(*args, **kwargs):
+        start = time.monotonic()
+        auth_counts[count_key] += 1
+        try:
+            return original(*args, **kwargs)
+        finally:
+            auth_counts[seconds_key] += time.monotonic() - start
+    setattr(cookies, name, observed)
+
+observe_auth('load_cookies', 'cookieLoads', 'cookieLoadSeconds')
+observe_auth('_get_mac_keyring_password', 'keychainRequests', 'keychainSeconds')
+atexit.register(lambda: sys.stderr.write('CLIPBOX_AUTH ' + json.dumps(auth_counts, separators=(',', ':')) + '\n'))
+"""#
+
+    static var script: String { authPrelude + "\n" + scriptBody }
+
+    private static let scriptBody = #"""
 import sys, json, atexit, os, copy, re, urllib.parse
 from gallery_dl import cookies
 from gallery_dl.extractor import twitter
@@ -77,12 +114,24 @@ if store:
     cookies._safari_cookies_database = lambda: open(store, 'rb')
 
 try:
-    bridge_options = json.loads(sys.stdin.read() or '{}')
+    bridge_options = json.loads(sys.stdin.readline() or '{}')
 except Exception:
     bridge_options = {}
 page_mode = bool(bridge_options.get('pageMode'))
 resume_cursors = bridge_options.get('cursors') or {}
 expected_owner = bridge_options.get('expectedOwnerID')
+
+if bridge_options.get('verifyOwner'):
+    spec = bridge_options['cookieSpec']
+    proof = clipbox_identity(spec)
+    # The parent validates the proof and takes the owner lease before timeline
+    # requests. Never print the proof to normal diagnostics or log cookies.
+    sys.stderr.write('CLIPBOX_IDENTITY ' + json.dumps(proof, separators=(',', ':')) + '\n')
+    sys.stderr.flush()
+    if sys.stdin.readline().strip() != 'proceed':
+        raise SystemExit(3)
+    expected_owner = proof['serverUserID'] if proof['serverVerified'] else None
+
 
 original_init_cursor = twitter.TwitterExtractor._init_cursor
 def init_cursor(self):
@@ -210,7 +259,46 @@ from gallery_dl import main
 main()
 """#
 
-    static let identityScript = #"""
+    private static let identityFunction = #"""
+from gallery_dl import config, cookies, extractor
+from gallery_dl.extractor import common, twitter
+import re, urllib.parse
+
+def clipbox_identity(spec):
+    config.set(("cache",), "file", None)
+    obj = extractor.find('https://x.com/i/bookmarks')
+    obj.initialize()
+    loaded = cookies.load_cookies(spec)
+    common.CACHE_COOKIES[tuple(spec)] = loaded
+    for cookie in loaded:
+        obj.cookies.set_cookie(cookie)
+
+    auth_present = obj.cookies.get('auth_token', domain=obj.cookies_domain) is not None
+    twid = obj.cookies.get('twid', domain=obj.cookies_domain)
+    claimed = None
+    if isinstance(twid, str):
+        decoded = urllib.parse.unquote(twid).strip('"')
+        match = re.search(r'(?:^|&)u=(\d+)(?:&|$)', decoded)
+        if match:
+            claimed = match.group(1)
+
+    result = dict(connected=bool(auth_present), cookieUserID=claimed,
+                  serverUserID=None, handle=None, serverVerified=False)
+    if auth_present and claimed:
+        obj.api = twitter.TwitterAPI(obj)
+        user = obj.api.user_by_rest_id(claimed)
+        if isinstance(user, dict) and user.get('rest_id'):
+            core = user.get('core') or user.get('legacy') or {}
+            result['serverUserID'] = str(user.get('rest_id'))
+            result['handle'] = core.get('screen_name')
+            result['serverVerified'] = result['serverUserID'] == claimed
+
+    return result
+"""#
+
+    static var verifiedPageScript: String { authPrelude + "\n" + identityFunction + "\n" + scriptBody }
+
+    static let identityScript = authPrelude + "\n" + identityFunction + "\n" + #"""
 import sys, json, os, re, urllib.parse
 from gallery_dl import cookies, extractor
 from gallery_dl.extractor import twitter
@@ -222,32 +310,7 @@ if store:
         raise SystemExit('Unsupported Safari cookie file')
     cookies._safari_cookies_database = lambda: open(store, 'rb')
 
-obj = extractor.find('https://x.com/i/bookmarks')
-obj.initialize()
-loaded = cookies.load_cookies(spec)
-for cookie in loaded:
-    obj.cookies.set_cookie(cookie)
-
-auth_present = obj.cookies.get('auth_token', domain=obj.cookies_domain) is not None
-twid = obj.cookies.get('twid', domain=obj.cookies_domain)
-claimed = None
-if isinstance(twid, str):
-    decoded = urllib.parse.unquote(twid).strip('"')
-    match = re.search(r'(?:^|&)u=(\d+)(?:&|$)', decoded)
-    if match:
-        claimed = match.group(1)
-
-result = dict(connected=bool(auth_present), cookieUserID=claimed,
-              serverUserID=None, handle=None, serverVerified=False)
-if auth_present and claimed:
-    obj.api = twitter.TwitterAPI(obj)
-    user = obj.api.user_by_rest_id(claimed)
-    if isinstance(user, dict) and user.get('rest_id'):
-        core = user.get('core') or user.get('legacy') or {}
-        result['serverUserID'] = str(user.get('rest_id'))
-        result['handle'] = core.get('screen_name')
-        result['serverVerified'] = result['serverUserID'] == claimed
-
+result = clipbox_identity(spec)
 sys.stdout.write(json.dumps(result, separators=(',', ':')))
 """#
 }

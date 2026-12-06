@@ -143,6 +143,36 @@ public struct IssueReport: Codable, Sendable {
     public let operations: [OperationObservation]
 }
 
+/// Counts of extractor function calls, not of macOS dialogs. Keychain duration
+/// is included in cookie-load duration; do not sum the two.
+public struct BrowserAuthSample: Codable, Sendable {
+    public var cookieLoads: Int
+    public var cookieLoadSeconds: Double
+    public var keychainRequests: Int?
+    public var keychainSeconds: Double?
+
+    var isValid: Bool {
+        cookieLoads >= 0 && cookieLoadSeconds.isFinite && cookieLoadSeconds >= 0
+            && (keychainRequests.map { $0 >= 0 } ?? true)
+            && (keychainSeconds.map { $0.isFinite && $0 >= 0 } ?? true)
+    }
+
+    mutating func merge(_ sample: Self) {
+        cookieLoads += sample.cookieLoads
+        cookieLoadSeconds += sample.cookieLoadSeconds
+        if let a = keychainRequests, let b = sample.keychainRequests { keychainRequests = a + b }
+        else { keychainRequests = nil }
+        if let a = keychainSeconds, let b = sample.keychainSeconds { keychainSeconds = a + b }
+        else { keychainSeconds = nil }
+    }
+}
+
+public struct BrowserAuthObservation: Codable, Sendable {
+    public var observedRuns: Int
+    public var total: BrowserAuthSample
+    public var last: BrowserAuthSample
+}
+
 public struct OperationObservation: Codable, Sendable {
     public let scope: IssueScope
     public let stage: IssueStage
@@ -151,6 +181,7 @@ public struct OperationObservation: Codable, Sendable {
     public var failedRuns: Int
     public var interruptedRuns: Int
     public var totalCompletedSeconds: Double
+    public var browserAuth: BrowserAuthObservation? = nil
 }
 
 private struct JournalContents: Codable {
@@ -177,10 +208,18 @@ private final class IssueRun: @unchecked Sendable {
     private var counts: [IssueKey: Int] = [:]
     private var interrupted = false
     private var ignored = false
+    private var auth: BrowserAuthSample?
     func add(_ key: IssueKey) { lock.withLock { counts[key, default: 0] += 1 } }
     func stop() { lock.withLock { interrupted = true } }
     func ignore() { lock.withLock { ignored = true } }
-    func snapshot() -> ([IssueKey: Int], Bool, Bool) { lock.withLock { (counts, interrupted, ignored) } }
+    func addAuth(_ sample: BrowserAuthSample) {
+        lock.withLock {
+            if auth == nil { auth = sample } else { auth?.merge(sample) }
+        }
+    }
+    func snapshot() -> ([IssueKey: Int], Bool, Bool, BrowserAuthSample?) {
+        lock.withLock { (counts, interrupted, ignored, auth) }
+    }
 }
 
 /// Local, bounded aggregate evidence. No raw logs, media identifiers, paths or
@@ -210,6 +249,10 @@ public struct IssueJournal: Sendable {
         active?.add(IssueKey(scope: scope, stage: stage, component: component, kind: kind))
     }
 
+    static func recordAuth(_ sample: BrowserAuthSample?) {
+        if let sample { active?.addAuth(sample) }
+    }
+
     static func interrupt() { active?.stop() }
     static func ignore() { active?.ignore() }
 
@@ -225,11 +268,11 @@ public struct IssueJournal: Sendable {
             defer {
                 let duration = start.duration(to: .now).components
                 let seconds = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
-                let (counts, interrupted, ignored) = run.snapshot()
+                let (counts, interrupted, ignored, auth) = run.snapshot()
                 // Diagnosis is auxiliary: a storage problem must not change the
                 // download outcome or cause a repeat of a completed side effect.
                 if !ignored || !counts.isEmpty {
-                    try? journal.persist(scope: scope, stage: stage, counts: counts, interrupted: interrupted, seconds: seconds)
+                    try? journal.persist(scope: scope, stage: stage, counts: counts, interrupted: interrupted, seconds: seconds, auth: auth)
                 }
             }
             do {
@@ -266,7 +309,7 @@ public struct IssueJournal: Sendable {
     // Internal for deterministic tests, including timestamps and cross-instance
     // updates. Counts are bounded by finite keys; the journal is not an event log.
     func persist(scope: IssueScope, stage: IssueStage, counts: [IssueKey: Int],
-                 interrupted: Bool, seconds: Double, now: Date = Date()) throws {
+                 interrupted: Bool, seconds: Double, now: Date = Date(), auth: BrowserAuthSample? = nil) throws {
         try access(now: now) { state in
             for (key, count) in counts where count > 0 {
                 if let i = state.issues.firstIndex(where: { $0.id == key.id }) {
@@ -295,6 +338,16 @@ public struct IssueJournal: Sendable {
                     completedRuns: 0, failedRuns: 0, interruptedRuns: 0, totalCompletedSeconds: 0))
             }
             state.operations[index].lastSeen = now
+            if let auth {
+                if var observation = state.operations[index].browserAuth {
+                    observation.observedRuns += 1
+                    observation.total.merge(auth)
+                    observation.last = auth
+                    state.operations[index].browserAuth = observation
+                } else {
+                    state.operations[index].browserAuth = BrowserAuthObservation(observedRuns: 1, total: auth, last: auth)
+                }
+            }
             if !counts.isEmpty {
                 state.operations[index].failedRuns += 1
             } else if interrupted {

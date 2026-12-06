@@ -440,12 +440,11 @@ public actor CollectionSyncService {
 
             let session = BrowserSession(browser: cookiesFromBrowser, profile: browserProfile, container: browserContainer)
             let sessionLease = try acquireXWork(scope: XWorkScope(session: session))
-            _ = sessionLease
-            var ownerID: String?
+            defer { withExtendedLifetime(sessionLease) {} }
+            let gate = XPreviewIdentityGate(session: session, accountName: accountName,
+                directory: coordinationDirectory)
+            defer { withExtendedLifetime(gate) {} }
             do {
-                ownerID = try await verifiedOwnerIDIfNeeded(collections: selected, accountName: accountName, session: session)
-                let ownerLease = try ownerID.map { try acquireXWork(scope: XWorkScope(ownerID: $0, session: session)) }
-                _ = ownerLease
                 let page = try await galleryDl.scanCollectionPage(
                     selected,
                     accountName: accountName,
@@ -454,8 +453,9 @@ public actor CollectionSyncService {
                     browserContainer: browserContainer,
                     mediaTypes: mediaTypes,
                     pageSize: pageSize,
-                    expectedOwnerID: ownerID
+                    identityGate: gate
                 )
+                let ownerID = gate.ownerID
                 let data = try await pagedBatchData(
                     collections: selected,
                     rawItems: page.items,
@@ -476,7 +476,7 @@ public actor CollectionSyncService {
                 lastExecutionNote = "Loaded one X page per selected collection. Additional pages are fetched only when requested."
                 return CollectionPagedPreview(result: data.result, hasMoreCollections: Set(page.continuations.keys))
             } catch let error as GalleryDlError {
-                try persistCooldownIfNeeded(error, session: session, ownerID: ownerID)
+                try persistCooldownIfNeeded(error, session: session, ownerID: gate.ownerID)
                 throw error
             }
         }

@@ -84,10 +84,17 @@ private final class PipeCapture: @unchecked Sendable {
     }
 }
 
+/// A single bounded control-line exchange with a child. The request is read
+/// from stderr and the reply goes to stdin; normal stdout remains unchanged.
+struct ProcessExchange: Sendable {
+    let prefix: String
+    let reply: @Sendable (String) -> Data
+}
+
 enum ProcessRunner {
     static func runAsync(
         executable: URL, arguments: [String], standardInput: Data? = nil,
-        timeout: TimeInterval? = 300
+        timeout: TimeInterval? = 300, exchange: ProcessExchange? = nil
     ) async throws -> ProcessResult {
         let control = ProcessControl()
         return try await withTaskCancellationHandler {
@@ -96,7 +103,7 @@ enum ProcessRunner {
                     do {
                         continuation.resume(returning: try run(
                             executable: executable, arguments: arguments,
-                            standardInput: standardInput, timeout: timeout, control: control
+                            standardInput: standardInput, timeout: timeout, control: control, exchange: exchange
                         ))
                     } catch { continuation.resume(throwing: error) }
                 }
@@ -110,13 +117,13 @@ enum ProcessRunner {
         timeout: TimeInterval? = nil
     ) throws -> ProcessResult {
         try run(executable: executable, arguments: arguments, environment: environment,
-                standardInput: standardInput, timeout: timeout, control: ProcessControl())
+                standardInput: standardInput, timeout: timeout, control: ProcessControl(), exchange: nil)
     }
 
     private static func run(
         executable: URL, arguments: [String],
         environment: [String: String]? = nil, standardInput: Data? = nil,
-        timeout: TimeInterval?, control: ProcessControl
+        timeout: TimeInterval?, control: ProcessControl, exchange: ProcessExchange?
     ) throws -> ProcessResult {
         let process = Process()
         process.executableURL = executable
@@ -135,6 +142,10 @@ enum ProcessRunner {
         defer { watchdog.cancel() }
 
         let group = DispatchGroup()
+        let exchangeInput = input.fileHandleForWriting
+        // The child may exit before accepting a reply. EPIPE must remain an
+        // ordinary I/O error, not terminate the entire ClipBox process.
+        _ = fcntl(exchangeInput.fileDescriptor, F_SETNOSIGPIPE, 1)
         let stdout = PipeCapture(), stderr = PipeCapture()
         for (pipe, capture, limit, required) in [
             (output, stdout, 256 * 1024 * 1024, true),
@@ -142,16 +153,51 @@ enum ProcessRunner {
         ] {
             group.enter()
             DispatchQueue.global().async {
-                defer { try? pipe.fileHandleForReading.close(); group.leave() }
-                while let chunk = try? pipe.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty {
+                defer {
+                    if !required, exchange != nil { try? exchangeInput.close() }
+                    try? pipe.fileHandleForReading.close()
+                    group.leave()
+                }
+                var pending = Data()
+                var replied = false
+                while true {
+                    // A control line must be delivered while the child is still
+                    // running; FileHandle.read(upToCount:) can wait for more data.
+                    let chunk: Data
+                    if !required, exchange != nil {
+                        chunk = pipe.fileHandleForReading.availableData
+                    } else {
+                        chunk = (try? pipe.fileHandleForReading.read(upToCount: 65536)) ?? Data()
+                    }
+                    guard !chunk.isEmpty else { break }
                     if !capture.append(chunk, limit: limit), required { control.stop(.outputLimitExceeded) }
+                    if !required, let exchange, !replied {
+                        pending.append(chunk)
+                        while let newline = pending.firstIndex(of: 10) {
+                            let line = String(decoding: pending[..<newline], as: UTF8.self)
+                            pending.removeSubrange(...newline)
+                            if line.hasPrefix(exchange.prefix) {
+                                replied = true
+                                let reply = exchange.reply(String(line.dropFirst(exchange.prefix.utf8.count)))
+                                try? exchangeInput.write(contentsOf: reply)
+                                try? exchangeInput.close()
+                                break
+                            }
+                        }
+                        // Control messages are intentionally small. Never retain an
+                        // unbounded stderr line while waiting for a handshake.
+                        if pending.count > 65536 { pending.removeAll(keepingCapacity: true) }
+                    }
                 }
             }
         }
         group.enter()
         DispatchQueue.global().async {
-            defer { try? input.fileHandleForWriting.close(); group.leave() }
-            if let standardInput { try? input.fileHandleForWriting.write(contentsOf: standardInput) }
+            defer {
+                if exchange == nil { try? exchangeInput.close() }
+                group.leave()
+            }
+            if let standardInput { try? exchangeInput.write(contentsOf: standardInput) }
         }
         process.waitUntilExit()
         group.wait()

@@ -235,6 +235,10 @@ final class ClipBoxCoreTests: XCTestCase {
         let session: BrowserCookieSource = .chrome
         _ = try await service.beginPagedXPreview(collections: [.xBookmarks], accountName: "ExampleUser",
             cookiesFromBrowser: session, pageSize: 50)
+        let auth = try IssueJournal(archive: store).report().operations.first { $0.stage == .scan }?.browserAuth
+        XCTAssertEqual(auth?.observedRuns, 1)
+        XCTAssertEqual(auth?.last.cookieLoads, 1)
+        XCTAssertEqual(auth?.last.keychainRequests, 1)
         let first = try await service.syncLoadedXPreview(collections: [.xBookmarks], accountName: "ExampleUser",
             cookiesFromBrowser: session, outputDirectory: temp)
         XCTAssertEqual(first?.downloaded, 1)
@@ -1370,7 +1374,24 @@ final class ClipBoxCoreTests: XCTestCase {
 
     private func makeFakeGalleryDl(in directory: URL, interpreterScript: String) throws -> URL {
         let interpreter = directory.appendingPathComponent("python-clipbox-test")
-        try interpreterScript.write(to: interpreter, atomically: true, encoding: .utf8)
+        let handshake = """
+        case "$2" in
+          *"user_by_rest_id"*"CLIPBOX_IDENTITY "*)
+            IFS= read -r options
+            printf '%s\\n' 'CLIPBOX_IDENTITY {"connected":true,"cookieUserID":"424242","serverUserID":"424242","handle":"ExampleUser","serverVerified":true}' >&2
+            IFS= read -r approval
+            [ "$approval" = proceed ] || exit 3
+            printf '%s\\n' 'CLIPBOX_AUTH {"cookieLoads":1,"cookieLoadSeconds":0.01,"keychainRequests":1,"keychainSeconds":0.005}' >&2
+            # Let the existing fixture handle the list, not the embedded identity helper.
+            shift 2
+            set -- -c "list-only" "$@"
+            ;;
+        esac
+        """
+        // The bridge source is passed as argv[2] by ProcessRunner.
+        let script = interpreterScript.replacingOccurrences(of: "#!/bin/sh\n",
+            with: "#!/bin/sh\n" + handshake + "\n")
+        try script.write(to: interpreter, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: interpreter.path)
         let executable = directory.appendingPathComponent("gallery-dl")
         try "#!\(interpreter.path)\n".write(to: executable, atomically: true, encoding: .utf8)
