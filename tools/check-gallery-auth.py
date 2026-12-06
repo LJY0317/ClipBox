@@ -23,9 +23,14 @@ subprocess.Popen = forbidden
 calls = []
 
 
+def fake_security(*args):
+    assert args[:2] == ("security", "find-generic-password")
+    calls.append("security")
+    return type("SyntheticProcess", (), {"returncode": 0})(), b"synthetic-only"
+
 def fake_key(*args, **kwargs):
     calls.append("keychain")
-    return b"synthetic-only"
+    return cookies.Popen_communicate("security", "find-generic-password")[1]
 
 
 def fake_cookie(name, value):
@@ -39,18 +44,33 @@ def fake_load(spec):
     return [fake_cookie("auth_token", "synthetic"), fake_cookie("twid", "u=424242")]
 
 
-def fake_items(self):
-    calls.append(self.subcategory)
-    assert self.cookies.get("twid", domain=".x.com") == "u=424242"
-    return iter(())
+# Exercise gallery-dl's actual extractor, pagination and response handling,
+# replacing only the API boundary. Do not replace the extractor items method.
+def fake_api_call(self, endpoint, params, *args, **kwargs):
+    kind = endpoint.rsplit("/", 1)[-1]
+    calls.append(kind)
+    assert self.extractor.cookies.get("twid", domain=".x.com") == "u=424242"
+    if kind in ("UserByRestId", "UserByScreenName"):
+        user = {
+            "rest_id": "424242",
+            "core": {"screen_name": "ExampleUser", "name": "Synthetic",
+                     "created_at": "Mon Jan 01 00:00:00 +0000 2024"},
+            "relationship_counts": {}, "tweet_counts": {}, "location": {},
+            "verification": {}, "privacy": {}, "profile_bio": {},
+        }
+        return {"data": {"user": {"result": user}}}
+    if kind == "Likes":
+        return {"data": {"user": {"result": {"timeline": {
+            "timeline": {"instructions": []}}}}}}
+    if kind == "Bookmarks":
+        return {"data": {"bookmark_timeline_v2": {"timeline": {"instructions": []}}}}
+    raise AssertionError("Unexpected API boundary: " + kind)
 
 
+cookies.Popen_communicate = fake_security
 cookies._get_mac_keyring_password = fake_key
 cookies.load_cookies = fake_load
-twitter.TwitterAPI.user_by_rest_id = lambda self, uid: {
-    "rest_id": uid, "core": {"screen_name": "ExampleUser"}}
-twitter.TwitterLikesExtractor.items = fake_items
-twitter.TwitterBookmarkExtractor.items = fake_items
+twitter.TwitterAPI._call = fake_api_call
 source = (Path(__file__).resolve().parent.parent /
           "Sources/ClipBoxCore/GalleryBridge.swift").read_text()
 
@@ -72,6 +92,7 @@ try:
                  "<synthetic-bridge>", "exec"), {})
 except SystemExit as exc:
     assert exc.code in (0, None), exc.code
-assert calls.count("load") == calls.count("keychain") == 1, calls
-assert "likes" in calls and "bookmark" in calls, calls
-print("gallery-dl identity + two collections: one synthetic cookie load and one Keychain request.")
+assert calls.count("load") == calls.count("keychain") == calls.count("security") == 1, calls
+assert calls.count("Likes") == 1 and calls.count("Bookmarks") == 1, calls
+assert calls.count("UserByRestId") == 1, calls
+print("gallery-dl identity + two collections: one synthetic cookie load, one Keychain helper, one security command.")

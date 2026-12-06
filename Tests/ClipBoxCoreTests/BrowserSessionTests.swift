@@ -92,6 +92,22 @@ final class BrowserSessionTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testTelemetryAndIdentifiersDoNotBecomeHTTPFailures() {
+        for value in [
+            #"CLIPBOX_AUTH {"cookieLoads":1,"cookieLoadSeconds":0.429401403}"#,
+            #"CLIPBOX_SCAN {"entries":429,"stop":"no_next_cursor"}"#,
+            #"CLIPBOX_IDENTITY {"cookieUserID":"429403401","serverVerified":true}"#,
+            "item 429403401 unavailable",
+            "Traceback: line 429 in extractor",
+            "elapsed 0.429 seconds"
+        ] {
+            XCTAssertNil(GalleryDlClient.classifyError(value, browser: .chrome), value)
+        }
+        guard case .rateLimited = GalleryDlClient.classifyError("AbortExtraction 429 Too Many Requests", browser: .chrome) else {
+            return XCTFail("Expected contextual HTTP failure")
+        }
+    }
+
     func testHTTPAndSecurityFailuresAreDistinct() {
         guard case .rateLimited(let delay) = GalleryDlClient.classifyError("HTTP 429 Retry-After: 37", browser: .chrome) else {
             return XCTFail("Expected rate limit")

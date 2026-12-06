@@ -308,6 +308,8 @@ public actor CollectionSyncService {
         limit: Int? = 100
     ) async throws -> CollectionBatchScanResult {
         return try await IssueJournal.observe(journal: IssueJournal(archive: archive), scope: .sites(collections.map(\.site)), stage: .scan) {
+            planCache.clear()
+            xPreviewPaging = nil
             let session = BrowserSession(browser: cookiesFromBrowser, profile: browserProfile, container: browserContainer)
             let xSelected = collections.contains { $0.site == "twitter" }
             let instagramSelected = collections.contains { $0.site == "instagram" }
@@ -403,16 +405,11 @@ public actor CollectionSyncService {
                     lastExecutionNote = "Collection list was queried because there was no matching, unexpired Preview plan."
                 }
             }
+            if reusableGallerySelection, !dryRun { planCache.clear() }
             let result = try await syncBatchData(scanData, ownerID: xSelected ? ownerID : nil,
                 session: session, cookiesFromBrowser: cookiesFromBrowser,
                 outputDirectory: outputDirectory, mediaTypes: mediaTypes, dryRun: dryRun,
                 progress: progress)
-            if reusableGallerySelection, !dryRun {
-                // A successful/partial Sync consumes the list plan. A later Sync must query
-                // the source again so newly saved items are visible; only an explicit
-                // Preview→Sync handoff reuses the already-loaded list.
-                planCache.clear()
-            }
             return result
         }
     }
@@ -426,7 +423,9 @@ public actor CollectionSyncService {
         mediaTypes: MediaTypeSelection = .defaultSelection,
         pageSize: Int = 50
     ) async throws -> CollectionPagedPreview {
-        return try await IssueJournal.observe(journal: IssueJournal(archive: archive), scope: .twitter, stage: .scan) {
+        return try await IssueJournal.observe(journal: IssueJournal(archive: archive), scope: .twitter, stage: .scan, authLoadBudget: 1) {
+            planCache.clear()
+            xPreviewPaging = nil
             var selected: [BuiltInCollection] = []
             for collection in collections where !selected.contains(collection) {
                 guard collection.site == "twitter" else {
@@ -546,6 +545,7 @@ public actor CollectionSyncService {
                 lastExecutionNote = "Loaded one additional X page for \(collection.displayName) without restarting from the first page."
                 return CollectionPagedPreview(result: data.result, hasMoreCollections: Set(state.continuations.keys))
             } catch let error as GalleryDlError {
+                if case .accountMismatch = error { xPreviewPaging = nil }
                 try persistCooldownIfNeeded(error, session: session, ownerID: state.ownerID)
                 throw error
             }
@@ -581,9 +581,17 @@ public actor CollectionSyncService {
 
             let sessionLease = try acquireXWork(scope: XWorkScope(session: session))
             _ = sessionLease
-            let verifiedOwner = try await verifiedOwnerIDIfNeeded(collections: collections, accountName: accountName, session: session)
+            let verifiedOwner: String?
+            do {
+                verifiedOwner = try await verifiedOwnerIDIfNeeded(collections: collections, accountName: accountName, session: session)
+            } catch let error as GalleryDlError {
+                if case .accountMismatch = error { xPreviewPaging = nil }
+                try persistCooldownIfNeeded(error, session: session, ownerID: state.ownerID)
+                throw error
+            }
             guard verifiedOwner == state.ownerID, verifiedOwner != nil else {
-                throw GalleryDlError.scanFailed("The X account changed since Preview. Start a new Preview before syncing.")
+                xPreviewPaging = nil
+                throw GalleryDlError.accountMismatch
             }
             let ownerLease = try verifiedOwner.map { try acquireXWork(scope: XWorkScope(ownerID: $0, session: session)) }
             _ = ownerLease
@@ -601,6 +609,7 @@ public actor CollectionSyncService {
 
     public func invalidateLoadedXPreview() {
         xPreviewPaging = nil
+        planCache.clear()
     }
 
     private func pagedBatchData(
@@ -1163,6 +1172,8 @@ public actor CollectionSyncService {
             if check.failureKind == .noAuthentication {
                 throw GalleryDlError.authenticationRequired(session.browser)
             }
+            if check.failureKind == .accountMismatch { throw GalleryDlError.accountMismatch }
+            if let underlyingError = check.underlyingError { throw underlyingError }
             throw GalleryDlError.scanFailed(check.message)
         }
         guard let identity = check.identity, identity.evidence == .serverVerified else { return nil }
@@ -1275,7 +1286,8 @@ public actor CollectionSyncService {
         let xCollections = selectedCollections.filter { $0.site == "twitter" }
         let xItems = xCollections.isEmpty ? [:] : try await galleryDl.scanCollections(
             xCollections, accountName: accountName, cookiesFromBrowser: cookiesFromBrowser,
-            browserProfile: browserProfile, browserContainer: browserContainer, mediaTypes: mediaTypes, limit: limit)
+            browserProfile: browserProfile, browserContainer: browserContainer, mediaTypes: mediaTypes, limit: limit,
+            expectedOwnerID: ownerID)
         for collection in selectedCollections {
             let result: CollectionScanResult
             if let items = xItems[collection] {

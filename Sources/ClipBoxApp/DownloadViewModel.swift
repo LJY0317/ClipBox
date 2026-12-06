@@ -348,6 +348,8 @@ final class DownloadViewModel: ObservableObject {
                     "사이트가 잠시 요청을 제한하고 있습니다. 잠시 후 다시 시도해 주세요.",
                     "The site is temporarily limiting requests. Try again a little later."
                 )
+            case .accountMismatch:
+                return AppLanguageStore.shared.text("브라우저의 X 계정을 확인해 주세요.", "Check the signed-in X account in your browser.")
             case .accessDenied:
                 return AppLanguageStore.shared.text(
                     "이 항목에 접근할 수 없습니다. 게시물이 비공개이거나 삭제되었는지, 선택한 브라우저에 로그인되어 있는지 확인해 주세요.",

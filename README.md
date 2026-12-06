@@ -55,7 +55,7 @@ clipbox issues --id <id> --json
 clipbox issues --acknowledge <id> --revision <uuid> --json
 ```
 
-The next command returns one unreviewed investigation candidate (or JSON `null`). Authentication, environment and external-service problems remain visible in the full report without being treated as confirmed code defects. Acknowledgment marks a specific revision reviewed; recurrence reopens it. The journal stores no private adapter identity, media URLs, account or raw error details. See [evidence-driven improvement](docs/improvement-workflow.md) for the retention policy, targeted verification, and agent resume workflow.
+The report can also retain bounded authentication counters and the latest failed extractor boundary (phase, exception category, exit status) without raw logs. The next command returns one unreviewed investigation candidate (or JSON `null`). Authentication, environment and external-service problems remain visible in the full report without being treated as confirmed code defects. Acknowledgment marks a specific revision reviewed; recurrence reopens it. The journal stores no private adapter identity, media URLs, account or raw error details. See [evidence-driven improvement](docs/improvement-workflow.md) for the retention policy, targeted verification, and agent resume workflow.
 
 ## Development
 

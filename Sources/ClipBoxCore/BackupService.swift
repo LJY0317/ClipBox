@@ -110,8 +110,12 @@ public actor BackupService {
         defer { try? FileManager.default.removeItem(at: stagingRoot) }
 
         let snapshotURL = stagingRoot.appendingPathComponent("history.sqlite3")
-        let records = try await archive.createSnapshotAndRecords(at: snapshotURL)
-        let memberships = try await archive.allCollectionMemberships()
+        try await archive.createSnapshot(at: snapshotURL)
+        // Read manifest counts and JSONL from the immutable snapshot, not
+        // from the live database (which another process can update meanwhile).
+        let snapshot = try ArchiveStore(databaseURL: snapshotURL)
+        let records = try await snapshot.allRecords()
+        let memberships = try await snapshot.allCollectionMemberships()
 
         let createdAt = ISO8601DateFormatter().string(from: Date())
         let preferences = (try? ClipBoxPreferencesStore.load()) ?? ClipBoxPreferences()
@@ -136,16 +140,14 @@ public actor BackupService {
             to: stagingRoot.appendingPathComponent("history.jsonl")
         )
 
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-        }
-
-        let result = try ProcessRunner.run(
-            executable: dittoURL,
-            arguments: ["-c", "-k", "--norsrc", stagingRoot.path, destination.path]
-        )
-        guard result.exitCode == 0 else {
-            throw BackupServiceError.archiveCommandFailed(Self.cleanCommandError(result))
+        try AtomicArchiveOutput.write(to: destination) { staged in
+            let result = try ProcessRunner.run(
+                executable: dittoURL,
+                arguments: ["-c", "-k", "--norsrc", stagingRoot.path, staged.path]
+            )
+            guard result.exitCode == 0 else {
+                throw BackupServiceError.archiveCommandFailed(Self.cleanCommandError(result))
+            }
         }
 
         return BackupCreationResult(

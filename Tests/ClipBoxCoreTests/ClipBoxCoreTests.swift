@@ -204,6 +204,40 @@ final class ClipBoxCoreTests: XCTestCase {
         XCTAssertEqual(record?.status, .downloading)
     }
 
+    func testFailedNewPreviewDiscardsEarlierPlanAndRecordsBoundary() async throws {
+        let temp = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let flag = temp.appendingPathComponent("fail")
+        let gallery = try makeFakeGalleryDl(in: temp, interpreterScript: """
+        #!/bin/sh
+        if [ -f '\(flag.path)' ]; then
+          echo 'CLIPBOX_BOUNDARY {"phase":"response","failure":"KeyError"}' >&2
+          echo 'synthetic extractor error' >&2
+          exit 1
+        fi
+        echo '[]'
+        """)
+        let store = try ArchiveStore(databaseURL: temp.appendingPathComponent("archive.sqlite3"))
+        let service = try CollectionSyncService(archive: store,
+            galleryDl: GalleryDlClient(executableURL: gallery),
+            xWorkDirectory: temp.appendingPathComponent("coord"))
+        _ = try await service.beginPagedXPreview(collections: [.xBookmarks], accountName: "ExampleUser",
+            cookiesFromBrowser: .chrome)
+        try Data().write(to: flag)
+        do {
+            _ = try await service.beginPagedXPreview(collections: [.xBookmarks], accountName: "ExampleUser",
+                cookiesFromBrowser: .chrome)
+            XCTFail("Expected failed refresh")
+        } catch {}
+        let stale = try await service.syncLoadedXPreview(collections: [.xBookmarks],
+            accountName: "ExampleUser", cookiesFromBrowser: .chrome)
+        XCTAssertNil(stale)
+        let evidence = try IssueJournal(archive: store).report().operations.first { $0.stage == .scan }
+        XCTAssertEqual(evidence?.lastFailedBridge?.phase, .response)
+        XCTAssertEqual(evidence?.lastFailedBridge?.failure, .keyError)
+        XCTAssertEqual(evidence?.lastFailedBridge?.exitCode, 1)
+    }
+
     func testConsumedXPreviewDoesNotHideNewItemOnNextSync() async throws {
         let temp = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
@@ -543,6 +577,43 @@ final class ClipBoxCoreTests: XCTestCase {
         XCTAssertEqual(observed.operations.first?.interruptedRuns, 1)
     }
 
+    func testFailedBackupAndXLSXPreserveExistingDestination() async throws {
+        let temp = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let failedTool = temp.appendingPathComponent("failed-ditto")
+        try """
+        #!/bin/sh
+        echo 'partial output' > "$5"
+        exit 3
+        """.write(to: failedTool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: failedTool.path)
+        let store = try ArchiveStore(databaseURL: temp.appendingPathComponent("archive.sqlite3"))
+        let backup = try BackupService(archive: store, dittoURL: failedTool)
+        let history = try HistoryExchangeService(archive: store, dittoURL: failedTool)
+        let previous = Data("previous valid artifact".utf8)
+        let backupURL = temp.appendingPathComponent("previous.clipboxbackup")
+        let xlsxURL = temp.appendingPathComponent("previous.xlsx")
+        try previous.write(to: backupURL)
+        try previous.write(to: xlsxURL)
+        do { _ = try await backup.createBackup(at: backupURL); XCTFail("Expected packaging failure") } catch {}
+        do { _ = try await history.export(to: xlsxURL); XCTFail("Expected export failure") } catch {}
+        XCTAssertEqual(try Data(contentsOf: backupURL), previous)
+        XCTAssertEqual(try Data(contentsOf: xlsxURL), previous)
+        // A tool claiming success while emitting an invalid archive must also
+        // leave the existing backup and workbook intact.
+        try """
+        #!/bin/sh
+        echo 'not a zip' > "$5"
+        exit 0
+        """.write(to: failedTool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: failedTool.path)
+        do { _ = try await backup.createBackup(at: backupURL); XCTFail("Expected invalid ZIP") } catch {}
+        do { _ = try await history.export(to: xlsxURL); XCTFail("Expected invalid ZIP") } catch {}
+        XCTAssertEqual(try Data(contentsOf: backupURL), previous)
+        XCTAssertEqual(try Data(contentsOf: xlsxURL), previous)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: temp.path).contains { $0.hasPrefix(".clipbox-output-") })
+    }
+
     func testPortableBackupRestoresHistoryIntoAnotherDatabaseByMerge() async throws {
         let temp = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
@@ -567,6 +638,7 @@ final class ClipBoxCoreTests: XCTestCase {
 
         let backupURL = temp.appendingPathComponent("portable.clipboxbackup")
         let sourceBackupService = try BackupService(archive: sourceStore)
+        try Data("previous artifact".utf8).write(to: backupURL)
         let created = try await sourceBackupService.createBackup(at: backupURL)
         XCTAssertEqual(created.recordCount, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: created.path))

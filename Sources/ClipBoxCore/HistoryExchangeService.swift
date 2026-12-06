@@ -268,16 +268,15 @@ public actor HistoryExchangeService {
             encoding: .utf8
         )
 
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-        }
-        let result = try ProcessRunner.run(
-            executable: dittoURL,
-            arguments: ["-c", "-k", "--norsrc", staging.path, destination.path]
-        )
-        guard result.exitCode == 0 else {
-            let message = result.stderr.isEmpty ? result.stdout : result.stderr
-            throw HistoryExchangeError.exportFailed(message)
+        try AtomicArchiveOutput.write(to: destination) { staged in
+            let result = try ProcessRunner.run(
+                executable: dittoURL,
+                arguments: ["-c", "-k", "--norsrc", staging.path, staged.path]
+            )
+            guard result.exitCode == 0 else {
+                let message = result.stderr.isEmpty ? result.stdout : result.stderr
+                throw HistoryExchangeError.exportFailed(message)
+            }
         }
     }
 

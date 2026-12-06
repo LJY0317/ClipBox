@@ -36,8 +36,11 @@ public enum IssueDisposition: String, Codable, Sendable {
 public enum IssueKind: String, Codable, Sendable {
     case malformedResponse, protocolMismatch, archiveFailure, missingMediaURL
     case runtimeFailure, timeout, outputLimit, unknownFailure, httpOther
+    case redundantAuthentication
     case missingDependency, configuration, permission, authentication, accountMismatch
     case rateLimited, securityChallenge, accessDenied, httpUnavailable, httpServer
+
+    var advisory: Bool { self == .redundantAuthentication }
 
     public var disposition: IssueDisposition {
         switch self {
@@ -73,6 +76,7 @@ struct IssueKey: Codable, Hashable, Sendable {
             case .rateLimited: classification = (.galleryDl, .rateLimited)
             case .securityChallenge: classification = (.galleryDl, .securityChallenge)
             case .accessDenied: classification = (.galleryDl, .accessDenied)
+            case .accountMismatch: classification = (.session, .accountMismatch)
             case .malformedOutput: classification = (.galleryDl, .malformedResponse)
             case .scanFailed: classification = (.galleryDl, .runtimeFailure)
             }
@@ -150,11 +154,15 @@ public struct BrowserAuthSample: Codable, Sendable {
     public var cookieLoadSeconds: Double
     public var keychainRequests: Int?
     public var keychainSeconds: Double?
+    public var securityCommands: Int? = nil
+    public var securityCommandFailures: Int? = nil
 
     var isValid: Bool {
         cookieLoads >= 0 && cookieLoadSeconds.isFinite && cookieLoadSeconds >= 0
             && (keychainRequests.map { $0 >= 0 } ?? true)
             && (keychainSeconds.map { $0.isFinite && $0 >= 0 } ?? true)
+            && (securityCommands.map { $0 >= 0 } ?? true)
+            && (securityCommandFailures.map { $0 >= 0 && $0 <= (securityCommands ?? 0) } ?? true)
     }
 
     mutating func merge(_ sample: Self) {
@@ -164,6 +172,10 @@ public struct BrowserAuthSample: Codable, Sendable {
         else { keychainRequests = nil }
         if let a = keychainSeconds, let b = sample.keychainSeconds { keychainSeconds = a + b }
         else { keychainSeconds = nil }
+        if let a = securityCommands, let b = sample.securityCommands { securityCommands = a + b }
+        else { securityCommands = nil }
+        if let a = securityCommandFailures, let b = sample.securityCommandFailures { securityCommandFailures = a + b }
+        else { securityCommandFailures = nil }
     }
 }
 
@@ -171,6 +183,29 @@ public struct BrowserAuthObservation: Codable, Sendable {
     public var observedRuns: Int
     public var total: BrowserAuthSample
     public var last: BrowserAuthSample
+}
+
+public enum BridgePhase: String, Codable, Sendable {
+    case setup, cookieLoad, identity, approval, request, response, extract
+}
+public enum BridgeFailure: String, Codable, Sendable {
+    case keyError = "KeyError", typeError = "TypeError", attributeError = "AttributeError"
+    case valueError = "ValueError", indexError = "IndexError", runtimeError = "RuntimeError"
+    case importError = "ImportError", moduleNotFoundError = "ModuleNotFoundError"
+    case authRequired = "AuthRequired", authorizationError = "AuthorizationError"
+    case abortExtraction = "AbortExtraction", httpError = "HttpError", connectionError = "ConnectionError"
+    case timeout = "Timeout", readTimeout = "ReadTimeout", stopExtraction = "StopExtraction"
+    case notFoundError = "NotFoundError", osError = "OSError", other
+}
+struct BridgeBoundarySample: Codable, Sendable {
+    let phase: BridgePhase
+    let failure: BridgeFailure?
+}
+public struct BridgeBoundaryObservation: Codable, Sendable {
+    public let phase: BridgePhase
+    public let failure: BridgeFailure?
+    public let exitCode: Int32
+    public var observedAt: Date = Date()
 }
 
 public struct OperationObservation: Codable, Sendable {
@@ -182,6 +217,8 @@ public struct OperationObservation: Codable, Sendable {
     public var interruptedRuns: Int
     public var totalCompletedSeconds: Double
     public var browserAuth: BrowserAuthObservation? = nil
+    public var lastBridge: BridgeBoundaryObservation? = nil
+    public var lastFailedBridge: BridgeBoundaryObservation? = nil
 }
 
 private struct JournalContents: Codable {
@@ -209,6 +246,8 @@ private final class IssueRun: @unchecked Sendable {
     private var interrupted = false
     private var ignored = false
     private var auth: BrowserAuthSample?
+    private var lastBridge: BridgeBoundaryObservation?
+    private var lastFailedBridge: BridgeBoundaryObservation?
     func add(_ key: IssueKey) { lock.withLock { counts[key, default: 0] += 1 } }
     func stop() { lock.withLock { interrupted = true } }
     func ignore() { lock.withLock { ignored = true } }
@@ -217,8 +256,14 @@ private final class IssueRun: @unchecked Sendable {
             if auth == nil { auth = sample } else { auth?.merge(sample) }
         }
     }
-    func snapshot() -> ([IssueKey: Int], Bool, Bool, BrowserAuthSample?) {
-        lock.withLock { (counts, interrupted, ignored, auth) }
+    func addBridge(_ sample: BridgeBoundaryObservation) {
+        lock.withLock {
+            lastBridge = sample
+            if sample.exitCode != 0 || sample.failure != nil { lastFailedBridge = sample }
+        }
+    }
+    func snapshot() -> ([IssueKey: Int], Bool, Bool, BrowserAuthSample?, BridgeBoundaryObservation?, BridgeBoundaryObservation?) {
+        lock.withLock { (counts, interrupted, ignored, auth, lastBridge, lastFailedBridge) }
     }
 }
 
@@ -253,11 +298,16 @@ public struct IssueJournal: Sendable {
         if let sample { active?.addAuth(sample) }
     }
 
+    static func recordBridge(_ sample: BridgeBoundaryObservation?) {
+        if let sample { active?.addBridge(sample) }
+    }
+
     static func interrupt() { active?.stop() }
     static func ignore() { active?.ignore() }
 
     static func observe<T: Sendable>(
         journal: Self, scope: IssueScope, stage: IssueStage,
+        authLoadBudget: Int? = nil,
         isolation: isolated (any Actor)? = #isolation,
         _ operation: () async throws -> T
     ) async rethrows -> T {
@@ -268,11 +318,17 @@ public struct IssueJournal: Sendable {
             defer {
                 let duration = start.duration(to: .now).components
                 let seconds = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
-                let (counts, interrupted, ignored, auth) = run.snapshot()
+                var (counts, interrupted, ignored, auth, bridge, failedBridge) = run.snapshot()
+                // Only explicit one-load boundaries have a budget; a multi-page
+                // sync or media refresh may legitimately load multiple times.
+                if let budget = authLoadBudget, let auth, auth.cookieLoads > budget {
+                    counts[IssueKey(scope: scope, stage: stage, component: .session,
+                                    kind: .redundantAuthentication), default: 0] += auth.cookieLoads - budget
+                }
                 // Diagnosis is auxiliary: a storage problem must not change the
                 // download outcome or cause a repeat of a completed side effect.
                 if !ignored || !counts.isEmpty {
-                    try? journal.persist(scope: scope, stage: stage, counts: counts, interrupted: interrupted, seconds: seconds, auth: auth)
+                    try? journal.persist(scope: scope, stage: stage, counts: counts, interrupted: interrupted, seconds: seconds, auth: auth, bridge: bridge, failedBridge: failedBridge)
                 }
             }
             do {
@@ -309,7 +365,8 @@ public struct IssueJournal: Sendable {
     // Internal for deterministic tests, including timestamps and cross-instance
     // updates. Counts are bounded by finite keys; the journal is not an event log.
     func persist(scope: IssueScope, stage: IssueStage, counts: [IssueKey: Int],
-                 interrupted: Bool, seconds: Double, now: Date = Date(), auth: BrowserAuthSample? = nil) throws {
+                 interrupted: Bool, seconds: Double, now: Date = Date(), auth: BrowserAuthSample? = nil,
+                 bridge: BridgeBoundaryObservation? = nil, failedBridge: BridgeBoundaryObservation? = nil) throws {
         try access(now: now) { state in
             for (key, count) in counts where count > 0 {
                 if let i = state.issues.firstIndex(where: { $0.id == key.id }) {
@@ -338,6 +395,8 @@ public struct IssueJournal: Sendable {
                     completedRuns: 0, failedRuns: 0, interruptedRuns: 0, totalCompletedSeconds: 0))
             }
             state.operations[index].lastSeen = now
+            if let bridge { state.operations[index].lastBridge = bridge }
+            if let failedBridge { state.operations[index].lastFailedBridge = failedBridge }
             if let auth {
                 if var observation = state.operations[index].browserAuth {
                     observation.observedRuns += 1
@@ -348,7 +407,7 @@ public struct IssueJournal: Sendable {
                     state.operations[index].browserAuth = BrowserAuthObservation(observedRuns: 1, total: auth, last: auth)
                 }
             }
-            if !counts.isEmpty {
+            if counts.keys.contains(where: { !$0.kind.advisory }) {
                 state.operations[index].failedRuns += 1
             } else if interrupted {
                 state.operations[index].interruptedRuns += 1

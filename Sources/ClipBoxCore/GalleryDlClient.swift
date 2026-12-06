@@ -7,6 +7,7 @@ public enum GalleryDlError: Error, LocalizedError, Sendable {
     case sessionExpired
     case securityChallenge
     case accessDenied
+    case accountMismatch
     case unsupportedCollection(String)
     case missingAccountName
     case authenticationRequired(BrowserCookieSource)
@@ -31,6 +32,8 @@ public enum GalleryDlError: Error, LocalizedError, Sendable {
             "X rejected this session. Sign in again in the selected browser profile, then test the connection."
         case .securityChallenge:
             "X requested an additional security check. ClipBox stopped instead of retrying automatically. Complete the check in the selected browser, then test the connection once."
+        case .accountMismatch:
+            "The selected browser is signed in to a different X account. Start a new Preview after choosing the correct account."
         case .accessDenied:
             "X denied this request. This does not by itself mean the account is suspended; the content may be unavailable, restricted, or the extractor may need an update."
         case .authenticationRequired(let browser):
@@ -113,7 +116,7 @@ final class XPreviewIdentityGate: @unchecked Sendable {
                 if let owner {
                     if let accountName, let handle = proof.handle,
                        accountName.caseInsensitiveCompare(handle) != .orderedSame {
-                        throw GalleryDlError.scanFailed("The selected browser is signed in to a different X account.")
+                        throw GalleryDlError.accountMismatch
                     }
                     let scope = XWorkScope(ownerID: owner, session: session)
                     if let directory { lease = try XWorkCoordinator.acquire(scope: scope, directory: directory) }
@@ -337,6 +340,7 @@ public actor GalleryDlClient {
             timeout: limit == nil ? 21_600 : 300
         )
         IssueJournal.recordAuth(GalleryBridge.authObservation(result.stderr))
+        IssueJournal.recordBridge(GalleryBridge.boundaryObservation(result.stderr, exitCode: result.exitCode))
         if let failure = Self.classifyError(result.stderr, browser: cookiesFromBrowser),
            case .browserCookieAccessFailed = failure {
             throw failure
@@ -368,7 +372,7 @@ public actor GalleryDlClient {
         _ collections: [BuiltInCollection], accountName: String? = nil,
         cookiesFromBrowser: BrowserCookieSource, browserProfile: String? = nil,
         browserContainer: String? = nil, mediaTypes: MediaTypeSelection = .defaultSelection,
-        limit: Int? = 100
+        limit: Int? = 100, expectedOwnerID: String? = nil
     ) async throws -> [BuiltInCollection: [CollectionItem]] {
         guard let executableURL else {
             throw GalleryDlError.unavailable
@@ -383,6 +387,9 @@ public actor GalleryDlClient {
         lastDiagnostics = []
         let interpreter = GalleryBridge.interpreter(for: executableURL)
         let safariStore = cookiesFromBrowser == .safari ? browserProfile : nil
+        if expectedOwnerID != nil, interpreter == nil {
+            throw GalleryDlError.unsupportedSession("X owner verification requires a Python-based gallery-dl installation.")
+        }
         if safariStore != nil, interpreter == nil {
             throw GalleryDlError.unsupportedSession("Selecting a Safari store requires a Python-based gallery-dl installation (such as Homebrew).")
         }
@@ -401,13 +408,20 @@ public actor GalleryDlClient {
         }
         arguments.append(contentsOf: urls)
 
+        let ownerInput = try expectedOwnerID.map {
+            try JSONSerialization.data(withJSONObject: ["expectedOwnerID": $0])
+        }
         let result = try await ProcessRunner.runAsync(
             executable: interpreter ?? executableURL,
             arguments: interpreter == nil ? arguments : ["-c", GalleryBridge.script, safariStore ?? ""] + arguments,
-            timeout: limit == nil ? 21600 : 300
+            standardInput: ownerInput, timeout: limit == nil ? 21600 : 300
         )
         IssueJournal.recordAuth(GalleryBridge.authObservation(result.stderr))
+        IssueJournal.recordBridge(GalleryBridge.boundaryObservation(result.stderr, exitCode: result.exitCode))
         lastDiagnostics = GalleryBridge.diagnostics(result.stderr)
+        if GalleryBridge.stderrWithoutPrivatePageState(result.stderr).contains("CLIPBOX_ACCOUNT_CHANGED") {
+            throw GalleryDlError.accountMismatch
+        }
         // gallery-dl can swallow cookie reader errors and report AuthRequired in JSON.
         // Classify stderr even when its process exit status is zero.
         if let failure = Self.classifyError(result.stderr, browser: cookiesFromBrowser),
@@ -516,13 +530,14 @@ public actor GalleryDlClient {
             exchange: exchange
         )
         IssueJournal.recordAuth(GalleryBridge.authObservation(result.stderr))
+        IssueJournal.recordBridge(GalleryBridge.boundaryObservation(result.stderr, exitCode: result.exitCode))
         try identityGate?.checkDenial()
         let diagnostics = GalleryBridge.diagnostics(result.stderr)
         lastDiagnostics = diagnostics
         let pageStates = GalleryBridge.pageStates(result.stderr)
         let safeStderr = GalleryBridge.stderrWithoutPrivatePageState(result.stderr)
         if safeStderr.contains("CLIPBOX_ACCOUNT_CHANGED") {
-            throw GalleryDlError.scanFailed("The X account in the selected browser profile changed. Start a new Preview before loading more pages.")
+            throw GalleryDlError.accountMismatch
         }
         if let failure = Self.classifyError(safeStderr, browser: cookiesFromBrowser),
            case .browserCookieAccessFailed = failure { throw failure }
@@ -930,6 +945,7 @@ public actor GalleryDlClient {
             arguments: interpreter == nil ? arguments : ["-c", GalleryBridge.script, safariStore ?? ""] + arguments,
             timeout: 90)
         IssueJournal.recordAuth(GalleryBridge.authObservation(result.stderr))
+        IssueJournal.recordBridge(GalleryBridge.boundaryObservation(result.stderr, exitCode: result.exitCode))
         guard result.exitCode == 0 else {
             if !isInstagram, let failure = Self.classifyError(result.stderr, browser: session.browser) { throw failure }
             return nil
@@ -943,7 +959,7 @@ public actor GalleryDlClient {
     }
 
     private static func instagramAuthenticationFailed(_ text: String) -> Bool {
-        let message = text.lowercased()
+        let message = GalleryBridge.stderrWithoutPrivatePageState(text).lowercased()
         return message.contains("authrequired")
             || message.contains("authenticated cookies")
             || message.contains("login_required")
@@ -992,6 +1008,7 @@ public actor GalleryDlClient {
             let result = try await ProcessRunner.runAsync(executable: interpreter,
                 arguments: ["-c", GalleryBridge.identityScript, safariStore ?? "", specification], timeout: 60)
             IssueJournal.recordAuth(GalleryBridge.authObservation(result.stderr))
+            IssueJournal.recordBridge(GalleryBridge.boundaryObservation(result.stderr, exitCode: result.exitCode))
             guard result.exitCode == 0 else {
                 if let failure = Self.classifyError(result.stderr, browser: session.browser) { throw failure }
                 throw GalleryDlError.scanFailed("The X identity check failed without exposing authentication details.")
@@ -1048,13 +1065,19 @@ public actor GalleryDlClient {
                 session: session,
                 connected: false,
                 message: error.localizedDescription,
-                failureKind: .runtimeError
+                failureKind: .runtimeError, underlyingError: error
             )
         }
     }
 
     static func classifyError(_ text: String, browser: BrowserCookieSource) -> GalleryDlError? {
-        let message = text.lowercased()
+        let message = GalleryBridge.stderrWithoutPrivatePageState(text).lowercased()
+        // Status codes require HTTP/error context, not a digit substring in a
+        // URL, traceback line number, media ID or telemetry duration.
+        func hasStatus(_ code: Int) -> Bool {
+            let pattern = #"(?m)(?:^\s*|\bhttp(?:/[0-9.]+)?(?:\s+(?:error|status))?\s*[:=]?\s+|\b(?:status(?:_code| code)?|http error)\s*[:=]\s*|\]\s*(?:error|warning):\s*|\b(?:abortextraction|httperror|authorizationerror)\s*[: ]\s*)(\#(code))(?:\b)(?![.\d])"#
+            return message.range(of: pattern, options: .regularExpression) != nil
+        }
         if message.contains("permission denied") || message.contains("operation not permitted") {
             return .browserCookieAccessFailed(browser, "permissionDenied")
         }
@@ -1072,14 +1095,14 @@ public actor GalleryDlClient {
             message.contains("challenge_required") || message.contains("temporarily locked") {
             return .securityChallenge
         }
-        if message.contains("ratelimit") || message.contains("rate limit") || message.contains("429") {
+        if message.contains("ratelimit") || message.contains("rate limit") || hasStatus(429) || message.contains("too many requests") {
             return .rateLimited(retryAfter(from: message))
         }
-        if message.contains("could not authenticate") || message.contains("authorizationerror") || message.contains("401") {
+        if message.contains("could not authenticate") || message.contains("authorizationerror") || hasStatus(401) || message.contains("401 unauthorized") {
             return .sessionExpired
         }
         if message.contains("authrequired") || message.contains("authenticated cookies needed") { return .authenticationRequired(browser) }
-        if message.contains("403") || message.contains("forbidden") { return .accessDenied }
+        if hasStatus(403) || message.contains("403 forbidden") || message.contains("forbidden") { return .accessDenied }
         return nil
     }
 

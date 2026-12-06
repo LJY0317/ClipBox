@@ -81,6 +81,21 @@ final class IssueJournalTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: journal.directory.appendingPathComponent("issues.json"), encoding: .utf8), "not a journal")
     }
 
+    func testExcessAuthInKnownOneLoadBoundaryIsAdvisoryNotFailedRun() async throws {
+        let journal = try journal()
+        let result = await IssueJournal.observe(journal: journal, scope: .twitter, stage: .scan, authLoadBudget: 1) {
+            IssueJournal.recordAuth(BrowserAuthSample(cookieLoads: 2, cookieLoadSeconds: 1,
+                keychainRequests: 2, keychainSeconds: 0.5))
+            return 42
+        }
+        XCTAssertEqual(result, 42)
+        let report = try journal.report()
+        XCTAssertEqual(report.operations.first?.completedRuns, 1)
+        XCTAssertEqual(report.operations.first?.failedRuns, 0)
+        XCTAssertEqual(try journal.next()?.kind, .redundantAuthentication)
+        XCTAssertEqual(try journal.next()?.occurrences, 1)
+    }
+
     func testScopeAndExpectedLifecycleOutcomes() {
         XCTAssertEqual(IssueScope.site("custom:synthetic-private"), .privateAdapter)
         XCTAssertEqual(IssueScope.site("secret.example.invalid"), .generic)

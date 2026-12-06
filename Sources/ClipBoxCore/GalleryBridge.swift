@@ -65,10 +65,21 @@ enum GalleryBridge {
         }
     }
 
+    /// Machine control/telemetry lines are not error text. In particular,
+    /// a floating-point duration may contain a number such as "429".
     static func stderrWithoutPrivatePageState(_ stderr: String) -> String {
         stderr.split(separator: "\n", omittingEmptySubsequences: false)
-            .filter { !$0.hasPrefix("CLIPBOX_PAGESTATE ") && !$0.hasPrefix("CLIPBOX_IDENTITY ") }
+            .filter { !$0.hasPrefix("CLIPBOX_PAGESTATE ") && !$0.hasPrefix("CLIPBOX_IDENTITY ")
+                && !$0.hasPrefix("CLIPBOX_AUTH ") && !$0.hasPrefix("CLIPBOX_SCAN ")
+                && !$0.hasPrefix("CLIPBOX_BOUNDARY ") }
             .joined(separator: "\n")
+    }
+
+    static func boundaryObservation(_ stderr: String, exitCode: Int32) -> BridgeBoundaryObservation? {
+        let lines = stderr.split(separator: "\n").filter { $0.hasPrefix("CLIPBOX_BOUNDARY ") }
+        guard lines.count == 1, let line = lines.first,
+              let sample = try? JSONDecoder().decode(BridgeBoundarySample.self, from: Data(line.dropFirst(17).utf8)) else { return nil }
+        return BridgeBoundaryObservation(phase: sample.phase, failure: sample.failure, exitCode: exitCode)
     }
 
     // Runs in the installed gallery-dl interpreter. Its internal hooks are isolated here;
@@ -97,6 +108,53 @@ def observe_auth(name, count_key, seconds_key):
 
 observe_auth('load_cookies', 'cookieLoads', 'cookieLoadSeconds')
 observe_auth('_get_mac_keyring_password', 'keychainRequests', 'keychainSeconds')
+
+# The installed gallery-dl helper invokes security through this boundary.
+# Never inspect its stdout, stderr, arguments beyond the program/verb, or key.
+original_communicate = getattr(cookies, 'Popen_communicate', None)
+if callable(original_communicate):
+    auth_counts['securityCommands'] = 0
+    auth_counts['securityCommandFailures'] = 0
+    def observe_communicate(*args):
+        is_keychain = len(args) >= 2 and args[0] in ('security', '/usr/bin/security') and args[1] == 'find-generic-password'
+        if not is_keychain:
+            return original_communicate(*args)
+        auth_counts['securityCommands'] += 1
+        try:
+            result = original_communicate(*args)
+            if result[0].returncode != 0:
+                auth_counts['securityCommandFailures'] += 1
+            return result
+        except BaseException:
+            auth_counts['securityCommandFailures'] += 1
+            raise
+    cookies.Popen_communicate = observe_communicate
+
+# One bounded observation per bridge process. No exception message, traceback,
+# URL, account identifier, or response text crosses into the journal.
+bridge_phase = 'setup'
+bridge_failure = None
+bridge_failure_phase = None
+def observe_failure(exc):
+    global bridge_failure, bridge_failure_phase
+    name = type(exc).__name__
+    allowed = ('KeyError', 'TypeError', 'AttributeError', 'ValueError',
+               'IndexError', 'RuntimeError', 'ImportError', 'ModuleNotFoundError',
+               'AuthRequired', 'AuthorizationError', 'AbortExtraction',
+               'HttpError', 'ConnectionError', 'Timeout', 'ReadTimeout',
+               'StopExtraction', 'NotFoundError', 'OSError')
+    if name == 'StopExtraction':
+        return
+    # Preserve the first failure boundary even if later collection work succeeds.
+    if bridge_failure is None:
+        bridge_failure = name if name in allowed else 'other'
+        bridge_failure_phase = bridge_phase
+
+def report_boundary():
+    sys.stderr.write('CLIPBOX_BOUNDARY ' + json.dumps(
+        dict(phase=bridge_failure_phase or bridge_phase, failure=bridge_failure), separators=(',', ':')) + '\n')
+atexit.register(report_boundary)
+
 atexit.register(lambda: sys.stderr.write('CLIPBOX_AUTH ' + json.dumps(auth_counts, separators=(',', ':')) + '\n'))
 """#
 
@@ -124,6 +182,7 @@ expected_owner = bridge_options.get('expectedOwnerID')
 if bridge_options.get('verifyOwner'):
     spec = bridge_options['cookieSpec']
     proof = clipbox_identity(spec)
+    bridge_phase = 'approval'
     # The parent validates the proof and takes the owner lease before timeline
     # requests. Never print the proof to normal diagnostics or log cookies.
     sys.stderr.write('CLIPBOX_IDENTITY ' + json.dumps(proof, separators=(',', ':')) + '\n')
@@ -189,9 +248,9 @@ def without_instructions(value):
     return value
 
 def call(self, endpoint, params, *args, **kwargs):
+    global bridge_phase
+    bridge_phase = 'request'
     kind = endpoint.rsplit('/', 1)[-1]
-    if kind not in ('Likes', 'Bookmarks'):
-        return original_call(self, endpoint, params, *args, **kwargs)
     if expected_owner:
         try:
             twid = self.extractor.cookies.get('twid', domain=self.extractor.cookies_domain)
@@ -199,10 +258,15 @@ def call(self, endpoint, params, *args, **kwargs):
             match = re.search(r'(?:^|&)u=(\d+)(?:&|$)', decoded)
             if not match or match.group(1) != str(expected_owner):
                 raise RuntimeError('CLIPBOX_ACCOUNT_CHANGED')
-        except RuntimeError:
-            raise
-        except Exception:
+        except Exception as exc:
+            observe_failure(exc)
             raise RuntimeError('CLIPBOX_ACCOUNT_CHANGED')
+    if kind not in ('Likes', 'Bookmarks'):
+        try:
+            return original_call(self, endpoint, params, *args, **kwargs)
+        except Exception as exc:
+            observe_failure(exc)
+            raise
     if page_mode and kind in terminators:
         # End this extractor after exactly one real server page. gallery-dl sees
         # a normal empty-instructions response, while no second network call is made.
@@ -211,9 +275,11 @@ def call(self, endpoint, params, *args, **kwargs):
         lastPageEntries=0, stop='interrupted_or_error'))
     try:
         data = original_call(self, endpoint, params, *args, **kwargs)
-    except BaseException:
+    except Exception as exc:
         stat['stop'] = 'request_failed_or_cancelled'
+        observe_failure(exc)
         raise
+    bridge_phase = 'response'
     stat['pages'] += 1
     ids = set()
     bottom = None
@@ -255,8 +321,27 @@ def report():
                 sys.stderr.write('CLIPBOX_PAGESTATE ' + json.dumps(dict(
                     collection=kind, nextCursor=page_state.get(kind)), separators=(',', ':')) + '\n')
 atexit.register(report)
+# gallery-dl may catch exceptions internally, so observe extractor failures
+# before its job layer turns them into an exit status.
+original_items = twitter.TwitterExtractor.items
+def observed_items(self):
+    global bridge_phase
+    bridge_phase = 'extract'
+    try:
+        yield from original_items(self)
+    except Exception as exc:
+        # An API exception already records the request boundary; otherwise
+        # the failure belongs to extractor response processing.
+        observe_failure(exc)
+        raise
+twitter.TwitterExtractor.items = observed_items
 from gallery_dl import main
-main()
+try:
+    bridge_phase = 'extract'
+    main()
+except Exception as exc:
+    observe_failure(exc)
+    raise
 """#
 
     private static let identityFunction = #"""
@@ -265,6 +350,16 @@ from gallery_dl.extractor import common, twitter
 import re, urllib.parse
 
 def clipbox_identity(spec):
+    global bridge_phase
+    bridge_phase = 'cookieLoad'
+    try:
+        return clipbox_identity_impl(spec)
+    except Exception as exc:
+        observe_failure(exc)
+        raise
+
+def clipbox_identity_impl(spec):
+    global bridge_phase
     config.set(("cache",), "file", None)
     obj = extractor.find('https://x.com/i/bookmarks')
     obj.initialize()
@@ -273,6 +368,7 @@ def clipbox_identity(spec):
     for cookie in loaded:
         obj.cookies.set_cookie(cookie)
 
+    bridge_phase = 'identity'
     auth_present = obj.cookies.get('auth_token', domain=obj.cookies_domain) is not None
     twid = obj.cookies.get('twid', domain=obj.cookies_domain)
     claimed = None

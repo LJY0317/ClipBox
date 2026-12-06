@@ -380,6 +380,7 @@ public struct BrowserSessionCheck: Sendable, Identifiable {
     public let identity: XSessionIdentity?
     public let failureKind: BrowserSessionCheckFailureKind?
     public let checkedAt: Date
+    let underlyingError: (any Error)?
 
     public init(
         session: BrowserSession,
@@ -387,7 +388,7 @@ public struct BrowserSessionCheck: Sendable, Identifiable {
         message: String,
         identity: XSessionIdentity? = nil,
         failureKind: BrowserSessionCheckFailureKind? = nil,
-        checkedAt: Date = Date()
+        checkedAt: Date = Date(), underlyingError: (any Error)? = nil
     ) {
         self.session = session
         self.connected = connected
@@ -395,6 +396,7 @@ public struct BrowserSessionCheck: Sendable, Identifiable {
         self.identity = identity
         self.failureKind = failureKind
         self.checkedAt = checkedAt
+        self.underlyingError = underlyingError
     }
 }
 

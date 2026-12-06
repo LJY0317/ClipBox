@@ -277,6 +277,11 @@ final class CollectionViewModel: ObservableObject {
         isWorking = true
         errorMessage = nil
         syncResult = nil
+        scanResult = nil
+        comparison = nil
+        isPagedXPreview = false
+        pagedPreviewHasMoreCollections = []
+        snapshotWarning = nil
         statusMessage = text("\(sourceName(selectedSource))을 확인하는 중…", "Checking \(selectedSource.displayName)…")
             + fullScanStatusSuffix
 
@@ -735,6 +740,15 @@ final class CollectionViewModel: ObservableObject {
     }
 
     private func friendlyError(_ error: Error) -> String {
+        if let coordinatorError = error as? XWorkCoordinatorError {
+            switch coordinatorError {
+            case .busy:
+                return text("다른 X 작업이 진행 중입니다. 완료되면 다시 시도해 주세요.", "Another X task is running. Try again after it finishes.")
+            case .cooldown(let until, _):
+                let time = until.formatted(date: .abbreviated, time: .shortened)
+                return text("X 요청이 일시 중지되었습니다. \(time) 이후 다시 시도해 주세요.", "X requests are paused until \(time). Try again after that time.")
+            }
+        }
         if let galleryError = error as? GalleryDlError {
             switch galleryError {
             case .unavailable:
@@ -742,7 +756,11 @@ final class CollectionViewModel: ObservableObject {
                     "X와 Instagram에서 저장한 항목을 가져오는 데 필요한 다운로드 구성 요소가 없습니다.",
                     "A download component needed for X and Instagram is missing."
                 )
-            case .rateLimited:
+            case .rateLimited(let seconds):
+                if let seconds {
+                    let minutes = max(1, Int(ceil(seconds / 60)))
+                    return text("사이트가 요청을 제한했습니다. 약 \(minutes)분 후 다시 시도해 주세요.", "The site limited requests. Try again in about \(minutes) minutes.")
+                }
                 return text(
                     "사이트가 잠시 요청을 제한하고 있습니다. 지금까지 받은 항목은 그대로 저장되어 있으니 잠시 후 다시 시도해 주세요.",
                     "The site is temporarily limiting requests. Items already downloaded are safe; try again a little later."
@@ -757,6 +775,8 @@ final class CollectionViewModel: ObservableObject {
                     "사이트에서 추가 확인을 요청했습니다. 선택한 브라우저에서 확인을 마친 뒤 다시 시도해 주세요.",
                     "The site needs an extra security check. Complete it in the selected browser, then try again."
                 )
+            case .accountMismatch:
+                return text("브라우저의 X 계정이 선택한 계정과 다릅니다. 올바른 계정을 선택하고 ‘항목 확인’을 다시 눌러 주세요.", "The browser is signed in to a different X account. Choose the correct account and check items again.")
             case .accessDenied:
                 return text(
                     "이 목록에 접근할 수 없습니다. 로그인한 계정에서 해당 목록을 볼 수 있는지 확인해 주세요.",
