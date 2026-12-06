@@ -10,6 +10,7 @@ from http.cookiejar import Cookie
 
 import gallery_dl
 import requests
+import os
 from gallery_dl import cookies
 from gallery_dl.extractor import twitter
 
@@ -18,6 +19,15 @@ def forbidden(*args, **kwargs):
     raise AssertionError("Real network or subprocess forbidden")
 
 
+if len(sys.argv) == 1:
+    for mode in ("identity", "list"):
+        subprocess.run([sys.executable, "-I", __file__, mode], check=True,
+                       env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    print("Independent X identity and list processes passed.")
+    raise SystemExit(0)
+
+mode = sys.argv[1]
+assert mode in ("identity", "list")
 requests.sessions.Session.request = forbidden
 subprocess.Popen = forbidden
 calls = []
@@ -80,19 +90,32 @@ def raw(name):
 
 
 spec = ["chrome", None, None, None, ".x.com"]
-sys.stdin = io.StringIO(json.dumps({
-    "pageMode": True, "verifyOwner": True, "cookieSpec": spec}) + "\nproceed\n")
-sys.argv = ["fixture", "", "--config-ignore", "--no-input", "--no-colors",
-            "--no-postprocessors", "--dump-json", "-o",
-            "extractor.twitter.cookies=" + json.dumps(spec),
-            "-o", "extractor.cookies-update=false", "-o", "cache.file=null",
-            "https://x.com/ExampleUser/likes", "https://x.com/i/bookmarks"]
-try:
-    exec(compile("\n".join(raw(n) for n in ("authPrelude", "identityFunction", "scriptBody")),
-                 "<synthetic-bridge>", "exec"), {})
-except SystemExit as exc:
-    assert exc.code in (0, None), exc.code
+if mode == "identity":
+    import contextlib
+    output = io.StringIO()
+    sys.argv = ["fixture", "", json.dumps(spec)]
+    with contextlib.redirect_stdout(output):
+        exec(compile("\n".join(raw(n) for n in ("authPrelude", "identityFunction")) +
+                     "\nimport json,sys\nresult = clipbox_identity(json.loads(sys.argv[2]))\n" +
+                     "sys.stdout.write(json.dumps(result))",
+                     "<synthetic-identity>", "exec"), {})
+    proof = json.loads(output.getvalue())
+    assert proof["serverVerified"] and proof["serverUserID"] == "424242", proof
+    assert calls.count("UserByRestId") == 1 and "Likes" not in calls and "Bookmarks" not in calls, calls
+else:
+    sys.stdin = io.StringIO(json.dumps({
+        "pageMode": True, "expectedOwnerID": "424242"}))
+    sys.argv = ["fixture", "", "--config-ignore", "--no-input", "--no-colors",
+                "--no-postprocessors", "--dump-json", "-o",
+                "extractor.twitter.cookies=" + json.dumps(spec),
+                "-o", "extractor.cookies-update=false", "-o", "cache.file=null",
+                "https://x.com/ExampleUser/likes", "https://x.com/i/bookmarks"]
+    try:
+        exec(compile("\n".join(raw(n) for n in ("authPrelude", "scriptBody")),
+                     "<synthetic-list>", "exec"), {})
+    except SystemExit as exc:
+        assert exc.code in (0, None), exc.code
+    assert calls.count("Likes") == 1 and calls.count("Bookmarks") == 1, calls
+    assert "UserByRestId" not in calls, calls
 assert calls.count("load") == calls.count("keychain") == calls.count("security") == 1, calls
-assert calls.count("Likes") == 1 and calls.count("Bookmarks") == 1, calls
-assert calls.count("UserByRestId") == 1, calls
-print("gallery-dl identity + two collections: one synthetic cookie load, one Keychain helper, one security command.")
+print("gallery-dl", mode, ": one synthetic cookie load and one security command.")

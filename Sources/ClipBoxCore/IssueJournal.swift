@@ -193,6 +193,9 @@ public enum BridgeFailure: String, Codable, Sendable {
     case valueError = "ValueError", indexError = "IndexError", runtimeError = "RuntimeError"
     case importError = "ImportError", moduleNotFoundError = "ModuleNotFoundError"
     case authRequired = "AuthRequired", authorizationError = "AuthorizationError"
+    case authenticationError = "AuthenticationError", challengeError = "ChallengeError"
+    case extractionError = "ExtractionError", terminateExtraction = "TerminateExtraction"
+    case restartExtraction = "RestartExtraction", cookieConflictError = "CookieConflictError"
     case abortExtraction = "AbortExtraction", httpError = "HttpError", connectionError = "ConnectionError"
     case timeout = "Timeout", readTimeout = "ReadTimeout", stopExtraction = "StopExtraction"
     case notFoundError = "NotFoundError", osError = "OSError", other

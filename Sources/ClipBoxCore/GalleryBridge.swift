@@ -140,7 +140,9 @@ def observe_failure(exc):
     name = type(exc).__name__
     allowed = ('KeyError', 'TypeError', 'AttributeError', 'ValueError',
                'IndexError', 'RuntimeError', 'ImportError', 'ModuleNotFoundError',
-               'AuthRequired', 'AuthorizationError', 'AbortExtraction',
+               'AuthRequired', 'AuthenticationError', 'AuthorizationError', 'ChallengeError',
+               'ExtractionError', 'TerminateExtraction', 'RestartExtraction', 'CookieConflictError',
+               'AbortExtraction',
                'HttpError', 'ConnectionError', 'Timeout', 'ReadTimeout',
                'StopExtraction', 'NotFoundError', 'OSError')
     if name == 'StopExtraction':
@@ -172,25 +174,12 @@ if store:
     cookies._safari_cookies_database = lambda: open(store, 'rb')
 
 try:
-    bridge_options = json.loads(sys.stdin.readline() or '{}')
+    bridge_options = json.loads(sys.stdin.read() or '{}')
 except Exception:
     bridge_options = {}
 page_mode = bool(bridge_options.get('pageMode'))
 resume_cursors = bridge_options.get('cursors') or {}
 expected_owner = bridge_options.get('expectedOwnerID')
-
-if bridge_options.get('verifyOwner'):
-    spec = bridge_options['cookieSpec']
-    proof = clipbox_identity(spec)
-    bridge_phase = 'approval'
-    # The parent validates the proof and takes the owner lease before timeline
-    # requests. Never print the proof to normal diagnostics or log cookies.
-    sys.stderr.write('CLIPBOX_IDENTITY ' + json.dumps(proof, separators=(',', ':')) + '\n')
-    sys.stderr.flush()
-    if sys.stdin.readline().strip() != 'proceed':
-        raise SystemExit(3)
-    expected_owner = proof['serverUserID'] if proof['serverVerified'] else None
-
 
 original_init_cursor = twitter.TwitterExtractor._init_cursor
 def init_cursor(self):
@@ -345,8 +334,8 @@ except Exception as exc:
 """#
 
     private static let identityFunction = #"""
-from gallery_dl import config, cookies, extractor
-from gallery_dl.extractor import common, twitter
+from gallery_dl import cookies, extractor
+from gallery_dl.extractor import twitter
 import re, urllib.parse
 
 def clipbox_identity(spec):
@@ -360,11 +349,9 @@ def clipbox_identity(spec):
 
 def clipbox_identity_impl(spec):
     global bridge_phase
-    config.set(("cache",), "file", None)
     obj = extractor.find('https://x.com/i/bookmarks')
     obj.initialize()
     loaded = cookies.load_cookies(spec)
-    common.CACHE_COOKIES[tuple(spec)] = loaded
     for cookie in loaded:
         obj.cookies.set_cookie(cookie)
 
@@ -391,8 +378,6 @@ def clipbox_identity_impl(spec):
 
     return result
 """#
-
-    static var verifiedPageScript: String { authPrelude + "\n" + identityFunction + "\n" + scriptBody }
 
     static let identityScript = authPrelude + "\n" + identityFunction + "\n" + #"""
 import sys, json, os, re, urllib.parse

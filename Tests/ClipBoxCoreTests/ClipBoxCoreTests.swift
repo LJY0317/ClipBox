@@ -204,12 +204,41 @@ final class ClipBoxCoreTests: XCTestCase {
         XCTAssertEqual(record?.status, .downloading)
     }
 
+    func testFirstXPreviewStopsBeforeListingOnAccountMismatch() async throws {
+        let temp = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let marker = temp.appendingPathComponent("listed")
+        let gallery = try makeFakeGalleryDl(in: temp, interpreterScript: """
+        #!/bin/sh
+        case "$2" in
+          *"user_by_rest_id"*) echo '{"connected":true,"cookieUserID":"424242","serverUserID":"424242","handle":"DifferentUser","serverVerified":true}'; exit 0 ;;
+        esac
+        touch '\(marker.path)'
+        echo '[]'
+        """)
+        let store = try ArchiveStore(databaseURL: temp.appendingPathComponent("archive.sqlite3"))
+        let service = try CollectionSyncService(archive: store,
+            galleryDl: GalleryDlClient(executableURL: gallery),
+            xWorkDirectory: temp.appendingPathComponent("coord"))
+        do {
+            _ = try await service.beginPagedXPreview(collections: [.xBookmarks], accountName: "ExampleUser",
+                cookiesFromBrowser: .chrome)
+            XCTFail("Expected account mismatch")
+        } catch GalleryDlError.accountMismatch {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        let observation = try IssueJournal(archive: store).report().operations.first { $0.stage == .scan }
+        XCTAssertEqual(observation?.browserAuth?.last.cookieLoads, 1)
+    }
+
     func testFailedNewPreviewDiscardsEarlierPlanAndRecordsBoundary() async throws {
         let temp = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: temp) }
         let flag = temp.appendingPathComponent("fail")
         let gallery = try makeFakeGalleryDl(in: temp, interpreterScript: """
         #!/bin/sh
+        case "$2" in
+          *"user_by_rest_id"*) echo '{"connected":true,"cookieUserID":"424242","serverUserID":"424242","handle":"ExampleUser","serverVerified":true}'; exit 0 ;;
+        esac
         if [ -f '\(flag.path)' ]; then
           echo 'CLIPBOX_BOUNDARY {"phase":"response","failure":"KeyError"}' >&2
           echo 'synthetic extractor error' >&2
@@ -271,8 +300,9 @@ final class ClipBoxCoreTests: XCTestCase {
             cookiesFromBrowser: session, pageSize: 50)
         let auth = try IssueJournal(archive: store).report().operations.first { $0.stage == .scan }?.browserAuth
         XCTAssertEqual(auth?.observedRuns, 1)
-        XCTAssertEqual(auth?.last.cookieLoads, 1)
-        XCTAssertEqual(auth?.last.keychainRequests, 1)
+        XCTAssertEqual(auth?.last.cookieLoads, 2)
+        XCTAssertEqual(auth?.last.keychainRequests, 2)
+        XCTAssertEqual(auth?.last.securityCommands, 2)
         let first = try await service.syncLoadedXPreview(collections: [.xBookmarks], accountName: "ExampleUser",
             cookiesFromBrowser: session, outputDirectory: temp)
         XCTAssertEqual(first?.downloaded, 1)
@@ -1446,23 +1476,11 @@ final class ClipBoxCoreTests: XCTestCase {
 
     private func makeFakeGalleryDl(in directory: URL, interpreterScript: String) throws -> URL {
         let interpreter = directory.appendingPathComponent("python-clipbox-test")
-        let handshake = """
-        case "$2" in
-          *"user_by_rest_id"*"CLIPBOX_IDENTITY "*)
-            IFS= read -r options
-            printf '%s\\n' 'CLIPBOX_IDENTITY {"connected":true,"cookieUserID":"424242","serverUserID":"424242","handle":"ExampleUser","serverVerified":true}' >&2
-            IFS= read -r approval
-            [ "$approval" = proceed ] || exit 3
-            printf '%s\\n' 'CLIPBOX_AUTH {"cookieLoads":1,"cookieLoadSeconds":0.01,"keychainRequests":1,"keychainSeconds":0.005}' >&2
-            # Let the existing fixture handle the list, not the embedded identity helper.
-            shift 2
-            set -- -c "list-only" "$@"
-            ;;
-        esac
+        let observations = """
+        printf '%s\\n' 'CLIPBOX_AUTH {"cookieLoads":1,"cookieLoadSeconds":0.01,"keychainRequests":1,"keychainSeconds":0.005,"securityCommands":1,"securityCommandFailures":0}' >&2
         """
-        // The bridge source is passed as argv[2] by ProcessRunner.
         let script = interpreterScript.replacingOccurrences(of: "#!/bin/sh\n",
-            with: "#!/bin/sh\n" + handshake + "\n")
+            with: "#!/bin/sh\n" + observations + "\n")
         try script.write(to: interpreter, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: interpreter.path)
         let executable = directory.appendingPathComponent("gallery-dl")
