@@ -15,12 +15,7 @@ Its core idea is simple: download media once, remember it permanently, and keep 
 - Cookies, session material, personal download history, private site URLs, and private adapters are never intended to be committed.
 - AI-agent-friendly adapter specifications and machine-readable CLI output are first-class design goals.
 
-## Planned interfaces
-
-- `clipbox` CLI for people, scripts, and AI agents.
-- Native SwiftUI macOS GUI for interactive use.
-
-## Current development features
+## Features
 
 - SQLite archive history stored outside the repository in the user's Application Support directory.
 - Duplicate detection by `site + canonical media ID`, independent of whether the downloaded file still exists locally.
@@ -55,7 +50,7 @@ clipbox issues --id <id> --json
 clipbox issues --acknowledge <id> --revision <uuid> --json
 ```
 
-The report can also retain bounded authentication counters and the latest failed extractor boundary (phase, exception category, exit status) without raw logs. The next command returns one unreviewed investigation candidate (or JSON `null`). Authentication, environment and external-service problems remain visible in the full report without being treated as confirmed code defects. Acknowledgment marks a specific revision reviewed; recurrence reopens it. The journal stores no private adapter identity, media URLs, account or raw error details. See [evidence-driven improvement](docs/improvement-workflow.md) for the retention policy, targeted verification, and agent resume workflow.
+`--next` returns one unreviewed candidate or JSON `null`. Acknowledging marks that revision reviewed; a recurrence reopens it. The journal stores no URLs, accounts, adapter names or error text. See [evidence-driven improvement](docs/improvement-workflow.md).
 
 ## Development
 
@@ -88,22 +83,13 @@ Built-in collection media types default to Videos + Photos + Animated media. The
 
 Instagram Saved currently imports video/Reels only. Saved photos remain untouched and are not added to the ClipBox archive by this built-in collection.
 
-For X, the native Collections UI defaults to selecting both Likes and Bookmarks. ClipBox treats the selected collections as a union for downloading: the same `site + media ID` is downloaded once even if it appears in both collections, while the SQLite membership table separately records that it was seen in Likes, Bookmarks, or both. The CLI exposes the same behavior as `clipbox scan x all` and `clipbox sync x all`.
-
-Incremental X Preview keeps continuation cursors in process memory only; cursors are not written to preferences, snapshots, diagnostics, or logs. The timeline response already contains a representative media/poster image URL. ClipBox derives a small `pbs.twimg.com` thumbnail URL from that metadata without a post-detail request, then lazily downloads only thumbnails for rows SwiftUI brings into view. Thumbnail requests use an ephemeral, cookie-free URL session, a memory-only cache, and at most three connections per image host. Profile avatars and engagement counters are intentionally not fetched separately because they add little value to archive verification.
+For X, Likes and Bookmarks are selected together by default (`clipbox scan x all`, `clipbox sync x all`). Media found in both is downloaded once. See [X browser sessions](docs/x-browser-sessions.md) for sign-in, privacy and limits.
 
 Use `clipbox --help` for the command list or add `--help` to a command, for example `clipbox download --help` or `clipbox backup restore --help`. Unknown options are errors.
 
 For scripts, `clipbox session list --json` returns `sessions` and discovery `issues`. `clipbox session check --json` checks X and reports `connected` and `message`, plus `failureKind` when available. A disconnected session exits with code 1.
 
 Both `clipbox sync` and `clipbox adapter sync` exit with code 0 on success, 1 for errors that prevent a result, and 2 when the summary reports failed items or an incomplete run. The summary is still written to standard output with code 2, including when using `--json`. A successful `--dry-run` exits with code 0 even if it finds items to download.
-
-From another working directory, provide the package path explicitly:
-
-```sh
-swift run --package-path "$HOME/LJY Projects/ClipBox" clipbox status
-swift run --package-path "$HOME/LJY Projects/ClipBox" ClipBoxApp
-```
 
 For a normal local development install without `swift run`:
 
