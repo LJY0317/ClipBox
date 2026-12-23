@@ -17,7 +17,7 @@ private final class SQLiteConnection: @unchecked Sendable {
 
 public enum ArchiveStoreError: Error, LocalizedError, Sendable {
     case openFailed(String)
-    case newerSchema(found: Int, supported: Int)
+    case unsupportedSchema(found: Int, supported: Int)
     case statementFailed(String)
     case executionFailed(String)
 
@@ -25,8 +25,8 @@ public enum ArchiveStoreError: Error, LocalizedError, Sendable {
         switch self {
         case .openFailed(let message):
             "Could not open the ClipBox archive database: \(message)"
-        case .newerSchema(let found, let supported):
-            "This archive was written by a newer ClipBox (format \(found); this version supports up to \(supported)). Update ClipBox to open it."
+        case .unsupportedSchema(let found, let supported):
+            "This archive uses format \(found), but this ClipBox reads only format \(supported)."
         case .statementFailed(let message):
             "Could not prepare an archive database statement: \(message)"
         case .executionFailed(let message):
@@ -60,9 +60,9 @@ public actor ArchiveStore {
 
         connection = SQLiteConnection(handle: db)
         try Self.execute(database: db, sql: "PRAGMA busy_timeout=5000;")
-        try Self.rejectNewerSchema(database: db)
+        try Self.requireSupportedSchema(database: db)
         try Self.configure(database: db)
-        try Self.migrate(database: db)
+        try Self.createSchema(database: db)
     }
 
     public func downloaded(identity: ArchiveIdentity) throws -> Bool {
@@ -588,10 +588,10 @@ public actor ArchiveStore {
         try execute(database: database, sql: "PRAGMA foreign_keys=ON;")
     }
 
-    private static let schemaVersion = 3
+    static let schemaVersion = 3
 
-    /// An older ClipBox must not write to, or mark as its own, an archive it does not understand.
-    private static func rejectNewerSchema(database: OpaquePointer) throws {
+    /// ClipBox must not write to, or mark as its own, an archive in another format.
+    private static func requireSupportedSchema(database: OpaquePointer) throws {
         guard try columnExists("value", in: "schema_metadata", database: database) else { return }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(
@@ -603,12 +603,12 @@ public actor ArchiveStore {
         defer { sqlite3_finalize(statement) }
         guard sqlite3_step(statement) == SQLITE_ROW else { return }
         let found = Int(sqlite3_column_int64(statement, 0))
-        guard found <= schemaVersion else {
-            throw ArchiveStoreError.newerSchema(found: found, supported: schemaVersion)
+        guard found == schemaVersion else {
+            throw ArchiveStoreError.unsupportedSchema(found: found, supported: schemaVersion)
         }
     }
 
-    private static func migrate(database: OpaquePointer) throws {
+    private static func createSchema(database: OpaquePointer) throws {
         try execute(
             database: database,
             sql: """
@@ -655,38 +655,6 @@ public actor ArchiveStore {
             );
             """
         )
-
-        if try !columnExists("owner_namespace", in: "collection_memberships", database: database) {
-            try execute(database: database, sql: "BEGIN IMMEDIATE TRANSACTION;")
-            do {
-                try execute(database: database, sql: "ALTER TABLE collection_memberships RENAME TO collection_memberships_v2;")
-                try execute(
-                    database: database,
-                    sql: """
-                    CREATE TABLE collection_memberships (
-                        site TEXT NOT NULL,
-                        owner_namespace TEXT NOT NULL,
-                        collection_name TEXT NOT NULL,
-                        media_id TEXT NOT NULL,
-                        source_url TEXT,
-                        first_seen_at TEXT NOT NULL,
-                        last_seen_at TEXT NOT NULL,
-                        PRIMARY KEY(site, owner_namespace, collection_name, media_id)
-                    );
-                    INSERT INTO collection_memberships (
-                        site, owner_namespace, collection_name, media_id, source_url, first_seen_at, last_seen_at
-                    )
-                    SELECT site, 'unknown', collection_name, media_id, source_url, first_seen_at, last_seen_at
-                    FROM collection_memberships_v2;
-                    DROP TABLE collection_memberships_v2;
-                    """
-                )
-                try execute(database: database, sql: "COMMIT;")
-            } catch {
-                try? execute(database: database, sql: "ROLLBACK;")
-                throw error
-            }
-        }
 
         try execute(
             database: database,

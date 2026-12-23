@@ -122,7 +122,7 @@ final class BrowserSessionTests: XCTestCase, @unchecked Sendable {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let empty = BrowserSessionDiscovery.report(home: root)
         XCTAssertTrue(empty.issues.filter { $0.browser == .safari }.isEmpty)
-        XCTAssertEqual(empty.discoveredSafariStoreCount, 0)
+        XCTAssertFalse(empty.sessions.contains { $0.browser == .safari && $0.profile != nil })
 
         let storeRoot = root.appendingPathComponent("Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteDataStore")
         try FileManager.default.createDirectory(at: storeRoot, withIntermediateDirectories: true)

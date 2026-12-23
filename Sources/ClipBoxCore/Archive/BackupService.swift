@@ -6,16 +6,16 @@ public struct ClipBoxBackupManifest: Codable, Equatable, Sendable {
     public let createdAt: String
     public let archiveSchemaVersion: Int
     public let recordCount: Int
-    public let collectionMembershipCount: Int?
+    public let collectionMembershipCount: Int
     public let includesPreferences: Bool
 
     public init(
         formatVersion: Int = 1,
         application: String = "ClipBox",
         createdAt: String,
-        archiveSchemaVersion: Int = 2,
+        archiveSchemaVersion: Int,
         recordCount: Int,
-        collectionMembershipCount: Int? = nil,
+        collectionMembershipCount: Int,
         includesPreferences: Bool
     ) {
         self.formatVersion = formatVersion
@@ -127,6 +127,7 @@ public actor BackupService {
 
         let manifest = ClipBoxBackupManifest(
             createdAt: createdAt,
+            archiveSchemaVersion: ArchiveStore.schemaVersion,
             recordCount: records.count,
             collectionMembershipCount: memberships.count,
             includesPreferences: true
@@ -212,10 +213,9 @@ public actor BackupService {
         }
 
         let memberships = try await backupStore.allCollectionMemberships()
-        if let expectedMembershipCount = manifest.collectionMembershipCount,
-           memberships.count != expectedMembershipCount {
+        guard memberships.count == manifest.collectionMembershipCount else {
             throw BackupServiceError.invalidBackup(
-                "manifest reports \(expectedMembershipCount) collection memberships but archive contains \(memberships.count)"
+                "manifest reports \(manifest.collectionMembershipCount) collection memberships but archive contains \(memberships.count)"
             )
         }
 

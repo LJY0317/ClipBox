@@ -15,7 +15,8 @@ SECRET_PATTERNS = [
 ]
 
 def run_git(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return subprocess.run(["git", *args], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          encoding="utf-8", errors="replace")
 
 def denylist_candidates() -> list[Path]:
     configured = os.environ.get("CLIPBOX_PRIVACY_DENYLIST")
@@ -60,8 +61,9 @@ def read_staged(path: str) -> str | None:
 
 def read_worktree(path: str) -> str | None:
     try:
-        return Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        # Images are checked too: their metadata can hold names and paths.
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return None
 
 def scan(paths: list[str], staged: bool, denylist: list[str]) -> list[str]:

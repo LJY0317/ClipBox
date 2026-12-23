@@ -17,7 +17,7 @@ These rules apply to AI coding agents working on the public ClipBox repository.
 - The product is currently macOS-only. Use Swift for the core and CLI, SwiftUI for the GUI, and AppKit selectively for macOS integrations that SwiftUI does not cover cleanly.
 - Treat `site + canonical media ID` as archive identity when a platform exposes a stable ID.
 - Do not use a local file's current presence as the sole indication that media was already downloaded.
-- Preserve archive migration and import/export portability.
+- Preserve import/export portability. Do not keep code for old formats: when the archive or settings format changes, convert existing data once and refuse any other format without changing it.
 
 ## Development
 

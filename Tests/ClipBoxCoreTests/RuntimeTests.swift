@@ -24,15 +24,16 @@ final class RuntimeTests: XCTestCase {
         XCTAssertNil(YtDlpClient.progress("[download] unrelated line"))
     }
 
-    func testChangingOneSettingKeepsTheOthersAndReadsEarlierFiles() throws {
+    func testChangingOneSettingKeepsTheOthers() throws {
         let directory = try makeTemporaryDirectory()
         let previous = ProcessInfo.processInfo.environment["CLIPBOX_DATA_DIR"]
         setenv("CLIPBOX_DATA_DIR", directory.path, 1)
         addTeardownBlock { if let previous { setenv("CLIPBOX_DATA_DIR", previous, 1) } else { unsetenv("CLIPBOX_DATA_DIR") } }
 
-        try ClipBoxPaths.ensureApplicationSupportDirectories()
-        try Data(#"{"xAccountHandle":"ExampleUser","collectionScanLimit":250,"collectionSource":"xCollections"}"#.utf8)
-            .write(to: ClipBoxPaths.preferencesFileURL)
+        try ClipBoxPreferencesStore.update {
+            $0.xHandle = "ExampleUser"
+            $0.scanLimit = 250
+        }
         try ClipBoxPreferencesStore.update { $0.outputDirectoryPath = "/Volumes/Example" }
         let loaded = try ClipBoxPreferencesStore.load()
         XCTAssertEqual(loaded.outputDirectoryPath, "/Volumes/Example")

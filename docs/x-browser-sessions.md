@@ -19,7 +19,7 @@ Chrome may ask for **Chrome Safe Storage** through macOS. This is the browser's 
 ## Safari
 
 - Safari 17 and later keep a separate cookie store for each profile. gallery-dl opens the first default file it finds and ignores the profile argument, so an old readable file can hide the real one. A cookie count does not prove a login.
-- ClipBox lists the legacy default files and Safari's own `WebKit/WebsiteDataStore/*/Cookies/Cookies.binarycookies`. It names a store only when SafariTabs has a real profile record for the same UUID. It does not scan other apps' containers or copy cookie files.
+- ClipBox lists Safari's default cookie file and its per-profile `WebKit/WebsiteDataStore/*/Cookies/Cookies.binarycookies`. It names a store only when SafariTabs has a real profile record for the same UUID. It does not scan other apps' containers or copy cookie files.
 - Selecting a store needs a Python-based gallery-dl (absolute Python shebang, such as the Homebrew package).
 - Permission denied and "readable but not signed in" are reported separately. On the development Mac, access was denied while the app was ad-hoc signed and changed on every build. A stable local signing identity fixed that. `tools/setup-local-signing.sh` creates it for local installs only.
 - Terminal having access does not prove the app has it. A sandboxed distribution would need another access route.

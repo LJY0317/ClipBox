@@ -147,45 +147,21 @@ final class ArchiveTests: XCTestCase {
         XCTAssertEqual(membershipCount, 1)
     }
 
-    func testLegacyCollectionMembershipMigrationKeepsUnknownOwnerAndSeparatesVerifiedOwners() async throws {
+    func testMembershipsWithoutAnOwnerStaySeparateFromVerifiedOwners() async throws {
         let temp = try makeTemporaryDirectory()
-        let databaseURL = temp.appendingPathComponent("legacy-v2.sqlite3")
-
-        var db: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(databaseURL.path, &db), SQLITE_OK)
-        guard let db else { return XCTFail("Could not create legacy database") }
-        let legacySQL = """
-        CREATE TABLE collection_memberships (
-            site TEXT NOT NULL,
-            collection_name TEXT NOT NULL,
-            media_id TEXT NOT NULL,
-            source_url TEXT,
-            first_seen_at TEXT NOT NULL,
-            last_seen_at TEXT NOT NULL,
-            PRIMARY KEY(site, collection_name, media_id)
-        );
-        INSERT INTO collection_memberships
-        VALUES ('twitter', 'likes', 'same-media', 'https://x.com/example/status/1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
-        """
-        XCTAssertEqual(sqlite3_exec(db, legacySQL, nil, nil, nil), SQLITE_OK)
-        sqlite3_close(db)
-
-        let store = try ArchiveStore(databaseURL: databaseURL)
-        let legacyPresent = try await store.collectionContains(
-            site: "twitter", collectionName: "likes", mediaID: "same-media"
-        )
-        XCTAssertTrue(legacyPresent)
-        let incorrectlyAssigned = try await store.collectionContains(
-            site: "twitter", collectionName: "likes", mediaID: "same-media", ownerID: "111"
-        )
-        XCTAssertFalse(incorrectlyAssigned)
-
+        let store = try ArchiveStore(databaseURL: temp.appendingPathComponent("archive.sqlite3"))
         let item = CollectionItem(
             site: "twitter",
             collectionName: "likes",
             mediaID: "same-media",
             sourceURL: "https://x.com/example/status/1"
         )
+        _ = try await store.recordCollectionItems([item], ownerID: nil)
+        let incorrectlyAssigned = try await store.collectionContains(
+            site: "twitter", collectionName: "likes", mediaID: "same-media", ownerID: "111"
+        )
+        XCTAssertFalse(incorrectlyAssigned)
+
         _ = try await store.recordCollectionItems([item], ownerID: "111")
         _ = try await store.recordCollectionItems([item], ownerID: "222")
 
@@ -314,16 +290,21 @@ final class ArchiveTests: XCTestCase {
         XCTAssertEqual(record?.outputPath, "/archive/final.mp4")
     }
 
-    func testArchiveFromANewerVersionIsLeftUntouched() async throws {
-        let url = try makeTemporaryDirectory().appendingPathComponent("archive.sqlite3")
-        try await ArchiveStore(databaseURL: url).record(media: makeMedia(), status: .downloaded)
-        var db: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
-        XCTAssertEqual(sqlite3_exec(db, "UPDATE schema_metadata SET value = '99' WHERE key = 'schema_version'", nil, nil, nil), SQLITE_OK)
-        sqlite3_close(db)
-        XCTAssertThrowsError(try ArchiveStore(databaseURL: url)) { error in
-            guard case ArchiveStoreError.newerSchema(found: 99, supported: _) = error else {
-                return XCTFail("Unexpected error: \(error)")
+    func testArchiveInAnotherFormatIsLeftUntouched() async throws {
+        for version in [2, 99] {
+            let url = try makeTemporaryDirectory().appendingPathComponent("archive.sqlite3")
+            try await ArchiveStore(databaseURL: url).record(media: makeMedia(), status: .downloaded)
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            XCTAssertEqual(sqlite3_exec(db, "UPDATE schema_metadata SET value = '\(version)' WHERE key = 'schema_version'", nil, nil, nil), SQLITE_OK)
+            // A second attempt fails the same way, so the first did not mark the archive as its own.
+            for _ in 0..<2 {
+                XCTAssertThrowsError(try ArchiveStore(databaseURL: url)) { error in
+                    guard case ArchiveStoreError.unsupportedSchema(found: version, supported: _) = error else {
+                        return XCTFail("Unexpected error: \(error)")
+                    }
+                }
             }
         }
     }

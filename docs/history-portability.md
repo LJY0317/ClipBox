@@ -13,9 +13,9 @@ history.jsonl
 preferences.json
 ```
 
-The SQLite file is created with SQLite's online backup API rather than copying a live WAL database directly. `manifest.json` records the backup format/schema versions and expected record count. Restore extracts to a temporary directory, validates the manifest and SQLite database, verifies the record count, then merges records into the current archive.
+The SQLite file is created with SQLite's online backup API rather than copying a live WAL database directly. `manifest.json` records the backup format/schema versions and expected record counts. Restore extracts to a temporary directory, validates the manifest and SQLite database, verifies the record counts, then merges records into the current archive.
 
-Merge is deliberately non-destructive. An incoming failed/discovered record cannot downgrade an item already known to have downloaded successfully, and an existing output path is retained when possible. This allows histories from multiple Macs to be combined safely.
+Merge is deliberately non-destructive. An incoming failed/discovered record cannot downgrade an item already known to have downloaded successfully, and an existing output path is retained when possible. This allows histories from multiple Macs to be combined safely. ClipBox reads only the current archive format, so a database or backup in another format is refused and left unchanged.
 
 Preferences are included for portability but are not restored by default because an old Mac's external-drive path may not exist on the new Mac. Both the CLI and the app can restore them when asked.
 

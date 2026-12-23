@@ -34,9 +34,9 @@ extension UserMessage {
                                "This list may be out of date. Check again."))
         case CollectionRequestError.noMatchingMediaType:
             self.init(text: tr("이 모음에는 선택한 종류의 미디어가 없습니다.", "This collection has none of the selected media types."))
-        case ArchiveStoreError.newerSchema:
-            self.init(text: tr("이 보관함은 더 새로운 ClipBox에서 만들었습니다. ClipBox를 업데이트해 주세요.",
-                               "This library was made by a newer ClipBox. Update ClipBox to open it."))
+        case ArchiveStoreError.unsupportedSchema:
+            self.init(text: tr("이 보관함은 다른 버전의 ClipBox에서 만들어 열 수 없습니다.",
+                               "This library was made by a different version of ClipBox and can't be opened."))
         default:
             self.init(text: error.localizedDescription)
         }

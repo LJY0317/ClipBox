@@ -108,10 +108,6 @@ public struct BrowserSessionDiscoveryReport: Sendable {
         self.labels = labels
         self.issues = issues
     }
-
-    public var discoveredSafariStoreCount: Int {
-        sessions.lazy.filter { $0.browser == .safari && $0.profile != nil }.count
-    }
 }
 
 public enum XSessionIdentityEvidence: String, Codable, Equatable, Sendable {
@@ -165,21 +161,16 @@ public enum BrowserSessionDiscovery {
         }
 
         let safariLibrary = home.appendingPathComponent("Library/Containers/com.apple.Safari/Data/Library")
-        let defaults = [home.appendingPathComponent("Library/Cookies/Cookies.binarycookies"),
-            safariLibrary.appendingPathComponent("Cookies/Cookies.binarycookies")]
-        for (index, file) in defaults.enumerated() {
-            switch probeSafariCookieFile(file) {
-            case .readable:
-                sessions.append(BrowserSession(browser: .safari, profile: file.path))
-            case .permissionDenied:
-                issues.append(.init(browser: .safari, kind: .fileReadPermissionDenied,
-                    area: index == 0 ? "Safari legacy cookie store" : "Safari default cookie store"))
-            case .unsupportedFormat:
-                issues.append(.init(browser: .safari, kind: .unsupportedFormat,
-                    area: index == 0 ? "Safari legacy cookie store" : "Safari default cookie store"))
-            case .missing, .unreadable:
-                break
-            }
+        let defaultStore = safariLibrary.appendingPathComponent("Cookies/Cookies.binarycookies")
+        switch probeSafariCookieFile(defaultStore) {
+        case .readable:
+            sessions.append(BrowserSession(browser: .safari, profile: defaultStore.path))
+        case .permissionDenied:
+            issues.append(.init(browser: .safari, kind: .fileReadPermissionDenied, area: "Safari default cookie store"))
+        case .unsupportedFormat:
+            issues.append(.init(browser: .safari, kind: .unsupportedFormat, area: "Safari default cookie store"))
+        case .missing, .unreadable:
+            break
         }
 
         let storeRoot = safariLibrary.appendingPathComponent("WebKit/WebsiteDataStore")

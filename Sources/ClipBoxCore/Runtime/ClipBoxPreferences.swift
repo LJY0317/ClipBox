@@ -1,7 +1,6 @@
 import Foundation
 
-/// Settings shared by the app and the CLI. The stored key names predate the current property
-/// names; they stay as they are so existing files and backups keep loading.
+/// Settings shared by the app and the CLI.
 public struct ClipBoxPreferences: Codable, Equatable, Sendable {
     public var outputDirectoryPath: String?
     /// The signed-in browser used for every site.
@@ -10,15 +9,6 @@ public struct ClipBoxPreferences: Codable, Equatable, Sendable {
     public var xCollections: [BuiltInCollection]?
     public var mediaTypes: MediaTypeSelection?
     public var scanLimit: Int?
-
-    private enum CodingKeys: String, CodingKey {
-        case outputDirectoryPath
-        case browserSession = "xBrowserSession"
-        case xHandle = "xAccountHandle"
-        case xCollections = "enabledXCollections"
-        case mediaTypes = "collectionMediaTypes"
-        case scanLimit = "collectionScanLimit"
-    }
 
     public init() {}
 

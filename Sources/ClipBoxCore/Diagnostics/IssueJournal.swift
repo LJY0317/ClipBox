@@ -111,7 +111,7 @@ struct IssueKey: Codable, Hashable, Sendable {
             case .malformedResponse: classification = (.privateAdapter, .malformedResponse)
             case .runtimeFailed: classification = (.privateAdapter, .runtimeFailure)
             }
-        case ArchiveStoreError.newerSchema: classification = (.archive, .configuration)
+        case ArchiveStoreError.unsupportedSchema: classification = (.archive, .configuration)
         case is ArchiveStoreError: classification = (.archive, .archiveFailure)
         case let error as ProcessRunnerError:
             switch error {
