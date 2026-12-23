@@ -12,7 +12,7 @@ How ClipBox uses an existing X login, why it works this way, and what to check w
 | Safari store | Works when the selected store holds the login and gallery-dl can read its format | Best effort |
 | `cookies.txt` or pasted cookies | Plaintext secrets that leak or go stale | Not supported |
 
-"Test connection" makes a small authenticated Bookmarks request, and a Likes request when a handle is entered. "Find X sessions" checks discovered profiles one at a time after a click. ClipBox does not probe accounts at launch or switch accounts after a failure. A handle identifies the Likes timeline; it does not authenticate. An empty successful response does not prove the handle belongs to the signed-in account.
+"Check Sign-In" (`clipbox session check`) asks X once which account the selected profile is signed in to, and compares it with the handle if there is one. It runs only on request. ClipBox does not probe accounts at launch or switch profiles after a failure. A handle identifies the Likes timeline; it does not authenticate.
 
 Chrome may ask for **Chrome Safe Storage** through macOS. This is the browser's encryption key, not the X password. Let the user decide; never tell them to grant permanent access. Firefox avoids this prompt.
 
@@ -29,19 +29,19 @@ Chrome may ask for **Chrome Safe Storage** through macOS. This is the browser's 
 - gallery-dl owns X endpoints, query IDs, headers and CSRF handling. `auth_token` is the login cookie. A missing `ct0` alone is not a failure, because the extractor can create it.
 - ClipBox owns normalization, deduplication, download state, retries and the interface.
 - Never put cookies in arguments, environment variables, logs, SQLite, preferences or exported files. ClipBox creates no cookie file, but a browser or tool may use its own temporary copy.
-- Preferences keep only the verified profile and the optional handle. "Forget" removes them.
+- Preferences keep only the chosen profile and the optional handle.
 - A Keychain copy of the session, a browser extension and an app-owned login were considered and not adopted. Each adds a second session or more permissions without a clear benefit.
 
 ## Preview and sync
 
-- Preview loads one timeline page at a time. The cursor stays in memory. The first preview verifies the identity in one process, takes the owner lease, then lists the collections in a second process that checks the owner again. Sync may reuse loaded pages, and checks the account before writing.
+- Preview loads one timeline page at a time. The cursor stays in memory. The first preview verifies the identity in one process, takes the owner lease, then lists the collections in a second process that checks the owner again. Downloading a preview uses the loaded pages and checks the account before writing.
 - Likes and Bookmarks share one download per media ID. Membership is stored by server-verified X user ID and means "seen in this collection", not "still there". A sync refuses to write when the identity cannot be verified. Older rows stay in an `unknown` namespace.
 - Do not use the post date as a checkpoint: an old post can be newly liked. Run a full scan first and repeat it from time to time.
 - Requests run in sequence with 1–2 second delays and bounded retries. Limited scans stop at a rate limit. Full scans wait for the reset, up to six hours, and can be stopped.
 - A full sync records post metadata before downloading, so an interrupted run finishes those posts first. It never stores cursors, direct media URLs or session tokens.
-- `scans/` keeps the latest and previous snapshot for each route, handle and scope (mode 0600). A missing item is never treated as deleted.
+- What is new comes from the archive alone. An item missing from a listing is never treated as deleted.
 - `date_bookmarked` comes from gallery-dl. No exact like time exists.
-- Thumbnails use URLs already in the timeline response. They load only for visible rows, without cookies, into memory.
+- Thumbnails use URLs already in the timeline response. They load without cookies, into memory only.
 
 ## Password prompts
 

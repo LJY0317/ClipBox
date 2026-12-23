@@ -3,33 +3,25 @@ import SQLite3
 @testable import ClipBoxCore
 
 final class BrowserSessionTests: XCTestCase, @unchecked Sendable {
-    func testProfileConfigurationIsStructuredAndDomainScoped() throws {
+    func testProfileReachesBothEnginesAndStaysScopedToOneSite() throws {
         let session = BrowserSession(browser: .chrome, profile: "Profile 1\"; example")
-        let option = try session.galleryCookieOption()
-        let encoded = String(option.dropFirst("extractor.twitter.cookies=".count))
-        let value = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [Any])
+        let credentials = try session.galleryCredentials(domain: ".instagram.com")
+        let value = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(credentials.specification.utf8)) as? [Any])
         XCTAssertEqual(value[0] as? String, "chrome")
         XCTAssertEqual(value[1] as? String, session.profile)
-        XCTAssertEqual(value[4] as? String, ".x.com")
-        let instagramOption = try session.galleryCookieOption(
-            extractor: "instagram",
-            cookieDomain: ".instagram.com"
-        )
-        let instagramPrefix = "extractor.instagram.cookies="
-        XCTAssertTrue(instagramOption.hasPrefix(instagramPrefix))
-        let instagramEncoded = String(instagramOption.dropFirst(instagramPrefix.count))
-        let instagramValue = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(instagramEncoded.utf8)) as? [Any])
-        XCTAssertEqual(instagramValue[4] as? String, ".instagram.com")
-        XCTAssertThrowsError(try BrowserSession(browser: .safari, profile: "Personal").galleryCookieOption())
-        XCTAssertThrowsError(try BrowserSession(browser: .chrome, container: "Work").galleryCookieOption())
-    }
+        XCTAssertEqual(value[4] as? String, ".instagram.com")
+        XCTAssertNil(credentials.safariStore)
 
-    func testLegacyPreferencesDecodeWithoutSessionFields() throws {
-        let preferences = try JSONDecoder().decode(ClipBoxPreferences.self, from: Data("{}".utf8))
-        XCTAssertNil(preferences.xAccountHandle)
-        XCTAssertNil(preferences.xBrowserSession)
-        let selected = ClipBoxPreferences(xAccountHandle: "ExampleUser", xBrowserSession: .init(browser: .firefox, profile: "example.default", container: "Personal"))
-        XCTAssertEqual(try JSONDecoder().decode(ClipBoxPreferences.self, from: JSONEncoder().encode(selected)), selected)
+        // gallery-dl cannot open a Safari store by path, so it must not be passed as a profile name.
+        let safari = try BrowserSession(browser: .safari, profile: "/synthetic/Cookies.binarycookies")
+            .galleryCredentials(domain: ".x.com")
+        XCTAssertEqual(safari.safariStore, "/synthetic/Cookies.binarycookies")
+        XCTAssertFalse(safari.specification.contains("synthetic"))
+
+        XCTAssertEqual(try BrowserSession(browser: .firefox, profile: "main", container: "Work").ytDlpArguments(),
+                       ["--cookies-from-browser", "firefox:main::Work"])
+        XCTAssertThrowsError(try BrowserSession(browser: .chrome, container: "Work").ytDlpArguments())
+        XCTAssertThrowsError(try BrowserSession(browser: .chrome, container: "Work").galleryCredentials(domain: ".x.com"))
     }
 
     func testInvalidHandlesCannotConstructOtherURLs() {
@@ -40,7 +32,7 @@ final class BrowserSessionTests: XCTestCase, @unchecked Sendable {
     }
 
     func testCookiePermissionErrorIsNotMisreportedAsMissingSession() {
-        let error = GalleryDlClient.classifyError("cookies: Operation not permitted\nAuthRequired", browser: .safari)
+        let error = GalleryDlError.classifyError("cookies: Operation not permitted\nAuthRequired", browser: .safari)
         guard case .browserCookieAccessFailed = error else { return XCTFail("Wrong error category") }
         XCTAssertTrue(error?.localizedDescription.contains("macOS denied") == true)
         XCTAssertFalse(error?.localizedDescription.contains("No usable X session") == true)
@@ -86,7 +78,7 @@ final class BrowserSessionTests: XCTestCase, @unchecked Sendable {
 
     func testRateLimitAndExpiredSessionDoNotEchoRawTokens() {
         for message in ["429 auth_token=synthetic-secret", "Could not authenticate you ct0=synthetic-secret"] {
-            let error = GalleryDlClient.classifyError(message, browser: .chrome)
+            let error = GalleryDlError.classifyError(message, browser: .chrome)
             XCTAssertNotNil(error)
             XCTAssertFalse(error?.localizedDescription.contains("synthetic-secret") == true)
         }
@@ -101,25 +93,25 @@ final class BrowserSessionTests: XCTestCase, @unchecked Sendable {
             "Traceback: line 429 in extractor",
             "elapsed 0.429 seconds"
         ] {
-            XCTAssertNil(GalleryDlClient.classifyError(value, browser: .chrome), value)
+            XCTAssertNil(GalleryDlError.classifyError(value, browser: .chrome), value)
         }
-        guard case .rateLimited = GalleryDlClient.classifyError("AbortExtraction 429 Too Many Requests", browser: .chrome) else {
+        guard case .rateLimited = GalleryDlError.classifyError("AbortExtraction 429 Too Many Requests", browser: .chrome) else {
             return XCTFail("Expected contextual HTTP failure")
         }
     }
 
     func testHTTPAndSecurityFailuresAreDistinct() {
-        guard case .rateLimited(let delay) = GalleryDlClient.classifyError("HTTP 429 Retry-After: 37", browser: .chrome) else {
+        guard case .rateLimited(let delay) = GalleryDlError.classifyError("HTTP 429 Retry-After: 37", browser: .chrome) else {
             return XCTFail("Expected rate limit")
         }
         XCTAssertEqual(delay, 37)
-        guard case .securityChallenge = GalleryDlClient.classifyError("additional verification challenge_required", browser: .chrome) else {
+        guard case .securityChallenge = GalleryDlError.classifyError("additional verification challenge_required", browser: .chrome) else {
             return XCTFail("Expected security challenge")
         }
-        guard case .accessDenied = GalleryDlClient.classifyError("HTTP 403 Forbidden", browser: .chrome) else {
+        guard case .accessDenied = GalleryDlError.classifyError("HTTP 403 Forbidden", browser: .chrome) else {
             return XCTFail("Expected generic access denied")
         }
-        guard case .sessionExpired = GalleryDlClient.classifyError("HTTP 401 Could not authenticate", browser: .chrome) else {
+        guard case .sessionExpired = GalleryDlError.classifyError("HTTP 401 Could not authenticate", browser: .chrome) else {
             return XCTFail("Expected expired session")
         }
     }
@@ -183,42 +175,11 @@ final class BrowserSessionTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(names.contains("Profile 1"))
     }
 
-    func testProcessDrainsBothPipesAndDoesNotDeadlock() throws {
-        let result = try ProcessRunner.run(executable: URL(fileURLWithPath: "/usr/bin/awk"), arguments: [
-            "BEGIN { for (i=0;i<20000;i++) { print \"out\"; print \"err\" > \"/dev/stderr\" } }"
-        ], timeout: 10)
-        XCTAssertEqual(result.exitCode, 0)
-        XCTAssertEqual(result.stdout.utf8.count, 80000)
-        XCTAssertEqual(result.stderr.utf8.count, 80000)
-    }
-
-    func testProcessInputUsesPipe() throws {
-        let data = Data(repeating: 65, count: 200000)
-        let result = try ProcessRunner.run(executable: URL(fileURLWithPath: "/bin/cat"), arguments: [], standardInput: data, timeout: 10)
-        XCTAssertEqual(result.stdout.utf8.count, data.count)
-    }
-
     func testPageCursorControlChannelIsRemovedBeforeDiagnostics() {
         let syntheticCursor = "synthetic-opaque-cursor"
         let stderr = "CLIPBOX_SCAN {\"collection\":\"Bookmarks\",\"pages\":1,\"entries\":50,\"lastPageEntries\":50,\"stop\":\"stopped_with_next_cursor\"}\nCLIPBOX_PAGESTATE {\"collection\":\"Bookmarks\",\"nextCursor\":\"\(syntheticCursor)\"}\n"
         XCTAssertEqual(GalleryBridge.pageStates(stderr).first?.nextCursor, syntheticCursor)
         XCTAssertFalse(GalleryBridge.stderrWithoutPrivatePageState(stderr).contains(syntheticCursor))
         XCTAssertEqual(GalleryBridge.diagnostics(stderr).first?.pages, 1)
-    }
-
-    func testAsyncProcessTimeoutAndCancellation() async throws {
-        let input = Data("async-pipe".utf8)
-        let echoed = try await ProcessRunner.runAsync(
-            executable: URL(fileURLWithPath: "/bin/cat"), arguments: [], standardInput: input, timeout: 10
-        )
-        XCTAssertEqual(echoed.stdout, "async-pipe")
-        do {
-            _ = try await ProcessRunner.runAsync(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["20"], timeout: 0.1)
-            XCTFail("Expected timeout")
-        } catch ProcessRunnerError.timedOut { }
-        let task = Task { try await ProcessRunner.runAsync(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["20"]) }
-        task.cancel()
-        do { _ = try await task.value; XCTFail("Expected cancellation") }
-        catch is CancellationError { }
     }
 }

@@ -1,131 +1,86 @@
 # ClipBox
 
-ClipBox is an open-source native macOS media download and archive toolkit built with Swift and SwiftUI around a shared core with CLI and GUI frontends.
+ClipBox is a native macOS app and command-line tool that saves videos and photos from links and from your own saved collections. It remembers what it has saved, so nothing downloads twice, even after you move the files to another drive or restore your history on another Mac.
 
-Its core idea is simple: download media once, remember it permanently, and keep that history portable even when the files themselves move to external storage.
+## What it does
 
-## Principles
+- **From a link.** Paste or drop a post or video address. A single item downloads right away. When an X or Instagram post holds several, you choose.
+- **Saved items.** Check X Bookmarks and Likes, Instagram Saved videos, or YouTube Liked and Watch Later. You see the list first, then download what is new.
+- **Library.** Every saved item is recorded by site and media ID, not by whether the file is still there.
+- **Private sites.** Connect other sites with your own script, kept outside this repository.
+- **Portable history.** Back up and restore, or export to Excel, CSV and JSONL.
 
-- Native macOS application using SwiftUI, with AppKit integration where useful.
-- One shared Swift core for CLI and GUI.
-- Incremental sync: skip media already archived, even if the files are no longer on the current computer.
-- Portable download-history backup and restore between computers.
-- User-selectable download destinations, defaulting to macOS Downloads under `ClipBox/`.
-- Public adapters may live in this repository; personal/custom site adapters and profiles must live outside the repository.
-- Cookies, session material, personal download history, private site URLs, and private adapters are never intended to be committed.
-- AI-agent-friendly adapter specifications and machine-readable CLI output are first-class design goals.
+ClipBox requests the best available quality and does not re-encode. It reads your browser's sign-in when needed and never stores passwords or cookies.
 
-## Features
+## Install
 
-- SQLite archive history stored outside the repository in the user's Application Support directory.
-- Duplicate detection by `site + canonical media ID`, independent of whether the downloaded file still exists locally.
-- Persistent default download-folder preference, initially `~/Downloads/ClipBox`.
-- `yt-dlp`-backed public URL inspection and best-quality download orchestration without ClipBox intentionally re-encoding video.
-- `ffmpeg` and `yt-dlp` dependency diagnostics.
-- CLI commands for status, format inspection, URL download, recent history, paths, and output-folder configuration.
-- SwiftUI download screen with link inspection, output-folder selection, download status, and persistent download history. X and Instagram posts with multiple photos or videos open a native item picker so users can download only the attachments they want; single-item links keep the one-click download path.
-- Portable `.clipboxbackup` history creation and merge restore from both the CLI and macOS Settings UI.
-- YouTube Liked Videos and Watch Later preview/sync using a user-selected local browser session; already-downloaded media is skipped from the SQLite archive even if its file has moved elsewhere.
-- X Likes and Bookmarks preview/sync through `gallery-dl`, with photos, videos, and animated media selectable independently. Normal X Preview is incremental: it requests one real timeline page at a time (up to about 50 posts per selected collection) and resumes from the opaque continuation cursor only when the user asks for another page. A full-history sync records incomplete X items without storing direct media URLs; after an interruption, the next full sync refreshes and downloads those items before checking newer pages. The native UI can scan Likes + Bookmarks together, collapse overlapping entries by canonical media ID, download one file, and still record both collection memberships. Media that exists in only one collection remains included in the union.
-- Instagram Saved video/Reels preview and sync through `gallery-dl` using the selected signed-in browser profile. ClipBox intentionally filters this built-in collection to video assets and skips saved photos. Archive identity uses Instagram's stable media ID so reruns skip completed downloads even if files later move elsewhere. Preview→Sync can reuse the same in-memory listing for up to 10 minutes when the browser session and settings are unchanged, and concurrent ClipBox processes fail fast instead of issuing duplicate Instagram work for the same browser session.
-- Human-readable history export to XLSX/CSV/JSONL, plus merge import from CSV/JSONL. XLSX identifiers are emitted as text cells to preserve long platform IDs exactly.
-- AI-agent-friendly private adapter scaffolds and a JSON executable protocol. Site-specific adapter files live only under ClipBox's Application Support directory and can be scanned/synced from both the CLI and native GUI.
-
-`yt-dlp`, `gallery-dl`, and `ffmpeg` are currently external runtime dependencies. ClipBox detects them in `PATH` and common Homebrew locations. A future packaging phase will decide whether the release app should bundle/manage these dependencies or continue to use user-installed copies.
-
-For Homebrew-based development:
+ClipBox needs macOS 27 or later and these tools:
 
 ```sh
-brew install yt-dlp gallery-dl ffmpeg
+brew install yt-dlp gallery-dl ffmpeg deno
 ```
 
-## Local diagnostics and improvement
-
-ClipBox aggregates privacy-safe, bounded operation evidence locally, with no AI or background monitoring. Use:
-
-```sh
-clipbox issues --json
-clipbox issues --next --json
-clipbox issues --id <id> --json
-clipbox issues --acknowledge <id> --revision <uuid> --json
-```
-
-`--next` returns one unreviewed candidate or JSON `null`. Acknowledging marks that revision reviewed; a recurrence reopens it. The journal stores no URLs, accounts, adapter names or error text. See [evidence-driven improvement](docs/improvement-workflow.md).
-
-## Development
-
-ClipBox currently uses Swift Package Manager:
-
-```sh
-swift build
-swift run clipbox status
-swift run clipbox paths
-swift run clipbox backup create
-swift run clipbox scan youtube liked --browser safari --limit 100
-swift run clipbox sync youtube watch-later --browser safari --dry-run
-swift run clipbox scan x bookmarks --media-types videos,photos,animated --browser chrome --profile "Profile 1" --limit 100
-swift run clipbox sync x likes --username '<handle>' --media-types videos,photos --browser chrome --profile "Profile 1" --dry-run
-swift run clipbox sync x all --username '<handle>' --media-types videos,photos,animated --browser chrome --profile "Profile 1" --dry-run
-swift run clipbox scan instagram saved --browser chrome --profile "Profile 1" --limit 100
-swift run clipbox sync instagram saved --browser chrome --profile "Profile 1" --dry-run
-swift run clipbox history export "$HOME/Downloads/ClipBox History.xlsx"
-swift run clipbox history import "$HOME/Downloads/ClipBox History.csv"
-swift run clipbox adapter init my-private-adapter
-swift run clipbox adapter doctor my-private-adapter
-swift run ClipBoxApp
-```
-
-Private adapter customization is intentionally local. `clipbox adapter init` creates `adapter.json`, `adapter.py`, and AI-agent instructions outside the Git checkout. See [Adapter architecture](docs/adapter-spec.md) and [Private adapter protocol](docs/private-adapter-protocol.md).
-
-Authenticated X and Instagram collection commands pass the selected browser/profile directly to gallery-dl. ClipBox does not export cookies or store session tokens. The GUI remembers a verified X profile and optionally the Likes handle in local preferences; these never belong in the public repository.
-
-Built-in collection media types default to Videos + Photos + Animated media. The native Collections UI exposes them as checkboxes, and the CLI can override them with `--media-types`. X photos use gallery-dl's original-size image URL when available; X animated GIF-style media is kept in the MP4 form served by X rather than being re-encoded into a GIF.
-
-Instagram Saved currently imports video/Reels only. Saved photos remain untouched and are not added to the ClipBox archive by this built-in collection.
-
-For X, Likes and Bookmarks are selected together by default (`clipbox scan x all`, `clipbox sync x all`). Media found in both is downloaded once. See [X browser sessions](docs/x-browser-sessions.md) for sign-in, privacy and limits.
-
-Use `clipbox --help` for the command list or add `--help` to a command, for example `clipbox download --help` or `clipbox backup restore --help`. Unknown options are errors.
-
-For scripts, `clipbox session list --json` returns `sessions` and discovery `issues`. `clipbox session check --json` checks X and reports `connected` and `message`, plus `failureKind` when available. A disconnected session exits with code 1.
-
-Both `clipbox sync` and `clipbox adapter sync` exit with code 0 on success, 1 for errors that prevent a result, and 2 when the summary reports failed items or an incomplete run. The summary is still written to standard output with code 2, including when using `--json`. A successful `--dry-run` exits with code 0 even if it finds items to download.
-
-For a normal local development install without `swift run`:
+There is no packaged release yet. Build and install from a checkout with Xcode 27:
 
 ```sh
 tools/install-dev.sh
-clipbox status
-clipbox gui
 ```
 
-The installer puts a native app at `~/Applications/ClipBox.app` and a persistent CLI binary under ClipBox's Application Support directory, then links `clipbox` into a writable command directory already on `PATH` when possible. If the local `ClipBox Local Development Code Signing` identity exists, packaging uses that stable identity; otherwise it falls back to ad-hoc signing. You can create the local-only identity with `/bin/sh tools/setup-local-signing.sh`. Its private key stays in the user's login Keychain and its trust is limited to the user `codeSign` policy. This is for repeated local development installs only, not Developer ID signing, notarization, or public distribution.
+This puts the app in `~/Applications/ClipBox.app` and links the `clipbox` command into a folder on your `PATH`. `tools/uninstall-dev.sh` removes both and keeps your history, settings, backups and private adapters. If you used `CLIPBOX_APP_INSTALL_DIR` or `CLIPBOX_CLI_BIN_DIR` to install, pass the same values to uninstall.
 
-If `CLIPBOX_CODESIGN_IDENTITY` is explicitly set, packaging requires that identity to exist and fails instead of silently falling back to ad-hoc signing.
+Files are saved to `~/Downloads/ClipBox` unless you choose another folder.
 
-`tools/uninstall-dev.sh` removes only that development app/CLI installation; it deliberately preserves archive history, preferences, backups, and private adapters. If installation used custom `CLIPBOX_APP_INSTALL_DIR` or `CLIPBOX_CLI_BIN_DIR` values, supply the same values when uninstalling. The installer stages and verifies the replacement app before changing the current installation and attempts to restore the previous app and CLI if replacement fails.
+## Command line
 
-For isolated development/automation runs, `CLIPBOX_DATA_DIR` and `CLIPBOX_DOWNLOAD_DIR` can redirect runtime state and downloaded files without changing the normal macOS locations. `CLIPBOX_YTDLP_PATH`, `CLIPBOX_GALLERYDL_PATH`, `CLIPBOX_FFMPEG_PATH`, and `CLIPBOX_CURL_PATH` can inject explicit executable paths for testing or future application packaging.
+```sh
+clipbox inspect "<url>"                       # what a link contains
+clipbox download "<url>" --items 1,3          # all items, or the ones you pick
+clipbox session list                          # browser profiles ClipBox can use
+clipbox session check --browser chrome --profile "Profile 1"
+clipbox scan x all --username ExampleUser --browser chrome --profile "Profile 1"
+clipbox sync youtube watch-later --browser firefox --limit 200
+clipbox sync x bookmarks --all                # the whole collection
+clipbox backup create
+clipbox history export history.xlsx
+```
 
-The macOS Command Line Tools are enough to build the current core, CLI, and SwiftUI executable. Full Xcode is required on a developer Mac for the local XCTest suite and will also be required later for the conventional signed/notarized `.app` release workflow. GitHub CI runs the test suite on a macOS/Xcode runner.
+Run `clipbox --help` for every command, or `clipbox <command> --help` for one.
 
-The default media destination is `~/Downloads/ClipBox` as resolved through macOS system directory APIs. Private runtime data and custom adapters live under the user's Application Support directory, outside the Git checkout.
+- `scan` only lists. `sync` downloads; add `--dry-run` to see what it would do.
+- Collections read the newest 100 entries by default. Use `--limit` or `--all` to change that.
+- Add `--json` for machine-readable output on standard output.
+- Exit codes: 0 finished, 1 could not run, 2 ran but some items failed or remain. The result is still printed with code 2.
 
-See [ROADMAP.md](ROADMAP.md) for planned implementation phases.
+X Likes needs your handle. The handle only picks the timeline; the browser profile provides the sign-in. See [X browser sessions](docs/x-browser-sessions.md).
+
+## Private sites
+
+```sh
+clipbox adapter init my-site
+clipbox adapter doctor my-site
+```
+
+This creates a small script project under Application Support, with instructions an AI coding agent can follow. See the [adapter overview](docs/adapter-spec.md) and the [protocol](docs/private-adapter-protocol.md).
+
+## Diagnostics
+
+ClipBox counts failures locally, by category only: no addresses, accounts or error text, and nothing is uploaded. `clipbox issues --next --json` returns the next one worth looking at. See [evidence-driven improvement](docs/improvement-workflow.md).
+
+## Development
+
+```sh
+swift build
+swift test --parallel                         # needs Xcode
+python3 tools/check-cli.py "$(swift build --show-bin-path)/clipbox"
+swift run ClipBoxApp
+```
+
+[Architecture](docs/architecture.md) explains how the code is organized, and the [roadmap](ROADMAP.md) lists what is planned.
+
+`CLIPBOX_DATA_DIR` and `CLIPBOX_DOWNLOAD_DIR` keep a development run away from your real history and files. `CLIPBOX_YTDLP_PATH`, `CLIPBOX_GALLERYDL_PATH`, `CLIPBOX_FFMPEG_PATH`, `CLIPBOX_DENO_PATH` and `CLIPBOX_CURL_PATH` select specific tools.
+
+macOS ties privacy permissions to an app's signature. `tools/setup-local-signing.sh` creates a local signing identity so that permissions survive rebuilds. It is for your own Mac only, not for distribution. If you set `CLIPBOX_CODESIGN_IDENTITY`, packaging fails rather than falling back to another identity.
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
-### X connection troubleshooting
-
-Use a signed-in Chrome, Firefox or Brave **profile**, then test it in Collections. A handle identifies the Likes timeline; it does not authenticate. Safari can select discovered WebKit cookie stores with a Python-based gallery-dl installation; use Test connection to find the signed-in store. See [X browser sessions and architecture](docs/x-browser-sessions.md).
-
-```sh
-clipbox session list
-clipbox session check --browser chrome --profile "Profile 1"
-clipbox scan x all --username ExampleUser --browser chrome --profile "Profile 1" --limit 100
-clipbox sync x all --username ExampleUser --browser chrome --profile "Profile 1" --all
-```
-
-Choose the profile containing your own X session. The first full import and periodic full scans discover older collection entries; bounded scans cover only the selected newest range. Archive identity prevents repeat downloads while retaining both Likes and Bookmarks membership. Collection membership means “observed in this collection”; it does not prove that the item remains liked/bookmarked today.

@@ -82,7 +82,7 @@ cookies._get_mac_keyring_password = fake_key
 cookies.load_cookies = fake_load
 twitter.TwitterAPI._call = fake_api_call
 source = (Path(__file__).resolve().parent.parent /
-          "Sources/ClipBoxCore/GalleryBridge.swift").read_text()
+          "Sources/ClipBoxCore/Engines/GalleryBridge.swift").read_text()
 
 
 def raw(name):

@@ -10,11 +10,11 @@ Built-in collection synchronization currently understands these selectable prima
 - Photos
 - Animated media
 
-All three are enabled by default. The macOS Collections screen exposes them as checkboxes, while the CLI accepts a comma-separated `--media-types` list.
+All three are enabled by default. The app shows the choice for X, the only built-in site with more than one type. The CLI accepts a comma-separated `--media-types` list for links and collections.
 
 For X, gallery-dl is used only to enumerate the authenticated timeline and identify the best direct asset URL. Photos use the original-size image request when X/gallery-dl makes it available. Animated GIF-style X media is normally served as MP4 and ClipBox preserves that file rather than converting it to GIF.
 
-YouTube's current built-in Liked/Watch Later collections yield video items, so selecting Photos or Animated media does not create additional YouTube files.
+YouTube's current built-in Liked/Watch Later collections yield video items, so a request for only photos or animated media is refused.
 
 Instagram Saved is intentionally video-only in the current built-in integration. ClipBox accepts video/Reels assets returned by gallery-dl and skips saved photos rather than silently expanding the scope of the feature.
 

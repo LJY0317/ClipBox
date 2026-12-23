@@ -4,7 +4,6 @@ Planned work only. Finished features are listed in the [README](README.md).
 
 ## Archive and command line
 
-- Schema migration framework beyond schema version 1
 - Filename-template customization
 - Published-date filters and richer collection ranges
 - XLSX import, after validating how edited workbooks store strings
@@ -12,8 +11,8 @@ Planned work only. Finished features are listed in the [README](README.md).
 
 ## App
 
-- Manual quality selection and collection range controls
-- Download cancellation and retry for failed items
+- Manual quality selection
+- Resuming a stopped link download from the library
 - App icon
 
 ## Private adapters

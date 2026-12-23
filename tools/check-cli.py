@@ -22,14 +22,14 @@ echo call >> "$CLIPBOX_FIXTURE_CALLS"
 case " $* " in
   *" --flat-playlist "*) echo '{"entries":[{"id":"fixture-bad","title":"Synthetic item","url":"https://example.invalid/fixture-bad"}]}' ;;
   *" --dump-single-json "*) echo '{"id":"fixture-bad","extractor_key":"Youtube","title":"Synthetic item","formats":[]}' ;;
-  *" --print "*) echo 'synthetic failure: https://example.invalid/fixture?private=do-not-retain' >&2; exit 2 ;;
+  *" --output "*) echo 'synthetic failure: https://example.invalid/fixture?private=do-not-retain' >&2; exit 2 ;;
   *) exit 99 ;;
 esac
 """, encoding="utf-8")
         engine.chmod(0o700)
         env = dict(os.environ, CLIPBOX_DATA_DIR=str(root / "data"),
                    CLIPBOX_DOWNLOAD_DIR=str(root / "downloads"),
-                   CLIPBOX_YTDLP_PATH=str(engine), CLIPBOX_FIXTURE_CALLS=str(calls))
+                   CLIPBOX_YTDLP_PATH=str(engine), CLIPBOX_FFMPEG_PATH="/usr/bin/true", CLIPBOX_FIXTURE_CALLS=str(calls))
 
         def run(*args, code=0):
             p = subprocess.run([str(binary), *args], env=env, text=True,
@@ -46,6 +46,12 @@ esac
         assert read("issues") == {"issues": [], "operations": []}
         assert read("issues", "--next") is None
         run("issues", "--next", "--id", "invalid", code=1)
+
+        # An item number that the link does not have is refused before anything downloads.
+        inspected = read("inspect", "https://example.invalid/fixture-bad")
+        assert [asset["media"]["mediaID"] for asset in inspected["assets"]] == ["fixture-bad"]
+        run("download", "https://example.invalid/fixture-bad", "--items", "2", code=1)
+        assert read("history") == []
 
         preview = read("sync", "youtube", "liked", "--dry-run", "--limit", "1")
         assert preview["dryRun"] and preview["failed"] == 0

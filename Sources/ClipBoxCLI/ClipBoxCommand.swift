@@ -6,14 +6,14 @@ private let clipBoxVersion = "0.2.0-dev"
 private enum CLIError: Error, LocalizedError {
     case missingArgument(String)
     case invalidArgument(String)
-    case incompleteSync
+    case incomplete
 
     var errorDescription: String? {
         switch self {
         case .missingArgument(let message), .invalidArgument(let message):
             message
-        case .incompleteSync:
-            "Sync did not complete."
+        case .incomplete:
+            "The operation did not complete."
         }
     }
 }
@@ -23,7 +23,7 @@ struct ClipBoxCommand {
     static func main() async {
         do {
             try await run()
-        } catch CLIError.incompleteSync {
+        } catch CLIError.incomplete {
             exit(2)
         } catch {
             fputs("clipbox: \(error.localizedDescription)\n", stderr)
@@ -59,17 +59,16 @@ struct ClipBoxCommand {
 
         case "status":
             try validatePositionals(arguments, atMost: 0)
-            let service = try ClipBoxService()
-            let dependencies = await service.dependencyStatus()
-            let historyCount = try await service.historyCount()
+            let historyCount = try await ClipBoxService().historyCount()
+            let tools = await ToolReport.current()
             if wantsJSON {
-                try printJSON(StatusPayload(dependencies: dependencies, historyCount: historyCount))
+                try printJSON(StatusPayload(version: clipBoxVersion, tools: tools, historyCount: historyCount))
             } else {
-                printStatus(dependencies: dependencies, historyCount: historyCount)
+                printStatus(tools: tools, historyCount: historyCount)
             }
 
-        case "formats":
-            try await runFormats(arguments: arguments, json: wantsJSON)
+        case "inspect":
+            try await runInspect(arguments: arguments, json: wantsJSON)
 
         case "download":
             try await runDownload(arguments: arguments, json: wantsJSON)
@@ -77,11 +76,11 @@ struct ClipBoxCommand {
         case "session":
             try await runSession(arguments: arguments, json: wantsJSON)
 
-        case "scan":
-            try await runCollectionScan(arguments: arguments, json: wantsJSON)
-
-        case "sync":
-            try await runCollectionSync(arguments: arguments, json: wantsJSON)
+        case "scan", "sync":
+            var remaining = arguments
+            let options = try takeRunOptions(from: &remaining, isSync: command == "sync")
+            let request = try takeCollectionRequest(from: &remaining, limit: options.limit)
+            try await runCollection(request, options: options, isSync: command == "sync", json: wantsJSON)
 
         case "issues":
             try runIssues(arguments: arguments, json: wantsJSON)
@@ -156,7 +155,7 @@ struct ClipBoxCommand {
                 throw CLIError.missingArgument("Usage: clipbox adapter doctor <id> [--json]")
             }
             let manager = PrivateAdapterManager()
-            let response = try await manager.observedDoctor(id: id)
+            let response = try await manager.doctor(id: id, journal: IssueJournal())
             if json {
                 try printJSON(response)
             } else {
@@ -186,145 +185,99 @@ struct ClipBoxCommand {
     ) async throws {
         guard arguments.count >= 2 else {
             throw CLIError.missingArgument(
-                "Usage: clipbox adapter \(subcommand) <id> <collection> [--browser chrome] [--limit <n>|--all] [--dry-run] [--output <folder>] [--json]"
+                "Usage: clipbox adapter \(subcommand) <id> <collection> [--browser <browser>] [--limit <n>|--all] [--dry-run] [--output <folder>] [--json]"
             )
         }
         try validatePositionals(Array(arguments.prefix(2)), atMost: 2)
-        let adapterID = arguments[0]
-        let collection = arguments[1]
         var remaining = Array(arguments.dropFirst(2))
-        let all = removeFlag("--all", from: &remaining)
-        let dryRun = subcommand == "sync" && removeFlag("--dry-run", from: &remaining)
-        let rawBrowser = try removeOption("--browser", from: &remaining) ?? BrowserCookieSource.safari.rawValue
-        guard let browser = try parseBrowser(rawBrowser) else {
-            throw CLIError.invalidArgument("A browser source is required.")
-        }
-        let rawLimit = try removeOption("--limit", from: &remaining)
-        let output = subcommand == "sync" ? try removeOption("--output", from: &remaining) : nil
-        if all, rawLimit != nil {
-            throw CLIError.invalidArgument("Use either --all or --limit, not both.")
-        }
-        let limit: Int?
-        if all {
-            limit = nil
-        } else if let rawLimit {
-            guard let parsed = Int(rawLimit), parsed > 0 else {
-                throw CLIError.invalidArgument("--limit must be a positive integer")
-            }
-            limit = parsed
-        } else {
-            limit = 100
-        }
-        guard remaining.isEmpty else {
-            throw CLIError.invalidArgument("Unexpected adapter arguments: \(remaining.joined(separator: " "))")
-        }
-
-        let service = try PrivateAdapterSyncService()
-        if subcommand == "scan" {
-            let result = try await service.scan(
-                adapterID: adapterID,
-                collection: collection,
-                browser: browser,
-                limit: limit
-            )
-            if json {
-                try printJSON(result)
-            } else {
-                print("adapter\t\(adapterID)")
-                print("collection\t\(collection)")
-                print("scanned\t\(result.items.count)")
-                print("unarchived\t\(result.unarchivedCount)")
-                for item in result.items {
-                    let state = item.alreadyDownloaded ? "archived" : (item.previouslySeen ? "seen" : "new")
-                    print("\(state)\t\(item.item.mediaID)\t\(item.item.title ?? "(untitled)")")
-                }
-            }
-            return
-        }
-
-        let outputURL = output.map {
-            URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath, isDirectory: true)
-        }
-        let result = try await service.sync(
-            adapterID: adapterID,
-            collection: collection,
-            browser: browser,
-            outputDirectory: outputURL,
-            limit: limit,
-            dryRun: dryRun
+        let options = try takeRunOptions(from: &remaining, isSync: subcommand == "sync")
+        let browser = try parseBrowser(try removeOption("--browser", from: &remaining)) ?? .safari
+        try validatePositionals(remaining, atMost: 0)
+        let request = CollectionRequest(
+            adapter: arguments[0], collection: arguments[1],
+            session: BrowserSession(browser: browser), limit: options.limit
         )
-        if json {
-            try printJSON(result)
-        } else {
-            print("adapter\t\(adapterID)")
-            print("collection\t\(collection)")
-            print("scanned\t\(result.scanned)")
-            print("unarchived\t\(result.unarchived)")
-            print("downloaded\t\(result.downloaded)")
-            print("skipped-archived\t\(result.skippedAlreadyArchived)")
-            print("failed\t\(result.failed)")
-            print("dry-run\t\(result.dryRun ? "yes" : "no")")
-            for failure in result.failures {
-                print("failure\t\(failure.mediaID)\t\(failure.error)")
-            }
-        }
-        try checkSyncCompletion(failed: result.failed)
+        try await runCollection(request, options: options, isSync: subcommand == "sync", json: json)
     }
 
-    private static func runFormats(arguments: [String], json: Bool) async throws {
+    private static func runInspect(arguments: [String], json: Bool) async throws {
         var arguments = arguments
-        let browser = try parseBrowser(try removeOption("--browser", from: &arguments))
+        let session = try takeSession(from: &arguments)
         try validatePositionals(arguments, atMost: 1)
         guard let url = arguments.first else {
-            throw CLIError.missingArgument("Usage: clipbox formats <url> [--browser <browser>] [--json]")
+            throw CLIError.missingArgument("Usage: clipbox inspect <url> [--browser <browser>] [--profile <directory>] [--json]")
         }
-        let service = try ClipBoxService()
-        let media = try await service.inspect(url: url, cookiesFromBrowser: browser)
+        let inspection = try await ClipBoxService().inspect(url: url, session: session)
         if json {
-            try printJSON(media)
-        } else {
-            printFormats(media)
+            try printJSON(inspection)
+            return
         }
+        print("item\tstate\ttype\tid\tresolution\ttitle")
+        for (index, asset) in inspection.assets.enumerated() {
+            let media = asset.media
+            let size = media.width.flatMap { width in media.height.map { "\(width)x\($0)" } } ?? "-"
+            print("\(index + 1)\t\(asset.alreadyDownloaded ? "archived" : "new")\t\(asset.mediaType.rawValue)\t\(asset.id)\t\(size)\t\(media.title ?? "(untitled)")")
+        }
+        for asset in inspection.assets where !asset.media.formats.isEmpty { printFormats(asset.media) }
     }
 
     private static func runDownload(arguments: [String], json: Bool) async throws {
         var arguments = arguments
         let force = removeFlag("--force", from: &arguments)
-        let output = try removeOption("--output", from: &arguments)
-        let browser = try parseBrowser(try removeOption("--browser", from: &arguments))
+        let output = try takeOutput(from: &arguments)
+        let session = try takeSession(from: &arguments)
+        let mediaTypes = try parseMediaTypes(try removeOption("--media-types", from: &arguments))
+        let numbers = try removeOption("--items", from: &arguments).map(parseItemNumbers)
         try validatePositionals(arguments, atMost: 1)
         guard let url = arguments.first else {
-            throw CLIError.missingArgument("Usage: clipbox download <url> [--output <folder>] [--browser <browser>] [--force] [--json]")
+            throw CLIError.missingArgument("Usage: clipbox download <url> [--items <1,3>] [--media-types <types>] [--output <folder>] [--browser <browser>] [--force] [--json]")
         }
 
-        let outputURL = output.map { URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath, isDirectory: true) }
         let service = try ClipBoxService()
-        let outcome = try await service.download(
-            url: url,
-            outputDirectory: outputURL,
-            force: force,
-            cookiesFromBrowser: browser
-        )
-
-        if json {
-            try printJSON(outcome)
-            return
+        let assets = try await service.inspect(url: url, session: session).assets
+        if let missing = numbers?.first(where: { !assets.indices.contains($0 - 1) }) {
+            throw CLIError.invalidArgument("Item \(missing) does not exist; this link has \(assets.count) item(s).")
+        }
+        let selected = assets.enumerated()
+            .filter { numbers?.contains($0.offset + 1) ?? true }
+            .map(\.element).filter { mediaTypes.contains($0.mediaType) }
+        guard !selected.isEmpty else {
+            throw CLIError.invalidArgument("This link has no media of the selected types.")
         }
 
-        switch outcome {
-        case .downloaded(let media, let outputPath):
-            print("Downloaded")
-            print("  title\t\(media.title ?? "(untitled)")")
-            print("  id\t\(media.site):\(media.mediaID)")
-            print("  file\t\(outputPath)")
-        case .skippedAlreadyArchived(let media, let previousPath):
-            print("Skipped: already archived")
-            print("  title\t\(media.title ?? "(untitled)")")
-            print("  id\t\(media.site):\(media.mediaID)")
-            if let previousPath {
-                print("  previous-file\t\(previousPath)")
+        var results: [DownloadPayload] = []
+        let showsProgress = !json && isatty(STDERR_FILENO) == 1
+        for asset in selected {
+            do {
+                let outcome = try await service.download(
+                    asset, session: session, outputDirectory: output, force: force,
+                    onProgress: showsProgress ? printProgress : nil
+                )
+                results.append(DownloadPayload(outcome))
+            } catch {
+                results.append(DownloadPayload(asset, error: error))
             }
+            if showsProgress { fputs("\u{1B}[2K\r", stderr) }
+            if !json, let result = results.last { print(result.line) }
         }
+        if json { try printJSON(results) }
+        if results.contains(where: { $0.error != nil }) { throw CLIError.incomplete }
+    }
+
+    @Sendable private static func printProgress(_ progress: TransferProgress) {
+        let text = switch progress.phase {
+        case .receiving: progress.fraction.map { "Downloading \(Int($0 * 100))%" } ?? "Downloading"
+        case .processing: "Finishing"
+        }
+        fputs("\u{1B}[2K\r\(text)", stderr)
+    }
+
+    private static func parseItemNumbers(_ value: String) throws -> Set<Int> {
+        let numbers = value.split(separator: ",").map { Int($0.trimmingCharacters(in: .whitespaces)) }
+        guard !numbers.isEmpty, numbers.allSatisfy({ ($0 ?? 0) > 0 }) else {
+            throw CLIError.invalidArgument("--items takes item numbers from `clipbox inspect`, for example 1,3")
+        }
+        return Set(numbers.compactMap { $0 })
     }
 
     private static func runSession(arguments: [String], json: Bool) async throws {
@@ -356,171 +309,63 @@ struct ClipBoxCommand {
         guard operation == "check" else {
             throw CLIError.invalidArgument("Usage: clipbox session list | check --browser <browser> [--profile <directory>] [--container <name>] [--username <expected-handle>]")
         }
-        let browser = try parseBrowser(try removeOption("--browser", from: &remaining) ?? "chrome") ?? .chrome
-        let profile = try removeOption("--profile", from: &remaining)
-        let container = try removeOption("--container", from: &remaining)
-        let username = try removeOption("--username", from: &remaining)
-        guard remaining.isEmpty else { throw CLIError.invalidArgument("Unexpected session check arguments") }
-        let result = try await GalleryDlClient().checkSession(
-            BrowserSession(browser: browser, profile: profile, container: container), accountName: username, journal: IssueJournal()
-        )
+        let session = try takeSession(from: &remaining) ?? BrowserSession(browser: .chrome)
+        let handle = try removeOption("--username", from: &remaining)
+        try validatePositionals(remaining, atMost: 0)
+        let result = try await GalleryDlClient().checkSession(session, handle: handle, journal: IssueJournal())
         if json {
             try printJSON(SessionCheckPayload(
                 session: result.session, connected: result.connected, message: result.message,
-                failureKind: result.failureKind?.rawValue, checkedAt: result.checkedAt
+                checkedAt: result.checkedAt
             ))
         } else {
-            print("\(browser.displayName)\t\(result.connected ? "connected" : "not connected")\t\(result.message)")
+            print("\(session.browser.displayName)\t\(result.connected ? "connected" : "not connected")\t\(result.message)")
         }
-        if !result.connected { throw CLIError.invalidArgument("X session check failed") }
+        if !result.connected { throw CLIError.incomplete }
     }
 
-    private static func runCollectionScan(arguments: [String], json: Bool) async throws {
-        let options = try parseCollectionOptions(arguments: arguments, allowDryRun: false)
-        let service = try CollectionSyncService()
-        if options.collections.count == 1, let collection = options.collections.first {
-            let result = try await service.scan(
-                collection: collection,
-                accountName: options.accountName,
-                cookiesFromBrowser: options.browser,
-                browserProfile: options.profile,
-                browserContainer: options.container,
-                mediaTypes: options.mediaTypes,
-                limit: options.limit
-            )
-
+    /// Scan and sync, for built-in collections and private adapters alike.
+    private static func runCollection(
+        _ request: CollectionRequest, options: RunOptions, isSync: Bool, json: Bool
+    ) async throws {
+        let service = try CollectionService()
+        guard isSync else {
+            let result = try await service.scan(request)
             if json {
                 try printJSON(result)
                 return
             }
-
-            print(collection.displayName)
-            print("scanned\t\(result.items.count)")
+            print("collections\t\(result.collections.joined(separator: " + "))")
+            print("entries\t\(result.scannedOccurrences)")
+            print("unique-media\t\(result.uniqueMediaCount)")
             print("unarchived\t\(result.unarchivedCount)")
             print("")
             for item in result.items {
                 let state = item.alreadyDownloaded ? "archived" : (item.previouslySeen ? "seen" : "new")
-                print("\(state)\t\(item.item.mediaType.rawValue)\t\(item.item.mediaID)\t\(item.item.title ?? "(untitled)")")
+                print("\(state)\t\(item.collections.joined(separator: "+"))\t\(item.item.mediaType.rawValue)\t\(item.item.mediaID)\t\(item.item.title ?? "(untitled)")")
             }
             return
         }
 
-        let result = try await service.scan(
-            collections: options.collections,
-            accountName: options.accountName,
-            cookiesFromBrowser: options.browser,
-                browserProfile: options.profile,
-                browserContainer: options.container,
-            mediaTypes: options.mediaTypes,
-            limit: options.limit
-        )
-        if json {
-            try printJSON(result)
-            return
-        }
-
-        print(collectionBatchDisplayName(options.collections))
-        print("collection-entries\t\(result.scannedOccurrences)")
-        print("unique-media\t\(result.uniqueMediaCount)")
-        print("overlap-merged\t\(result.duplicateOccurrencesCollapsed)")
-        print("unarchived\t\(result.unarchivedCount)")
-        print("")
-        for item in result.items {
-            let state = item.alreadyDownloaded ? "archived" : (item.previouslySeen ? "seen" : "new")
-            let memberships = item.collections.map(\.collectionName).joined(separator: "+")
-            print("\(state)\t\(memberships)\t\(item.item.mediaType.rawValue)\t\(item.item.mediaID)\t\(item.item.title ?? "(untitled)")")
-        }
-    }
-
-    private static func runCollectionSync(arguments: [String], json: Bool) async throws {
-        let options = try parseCollectionOptions(arguments: arguments, allowDryRun: true)
-        let outputURL = options.output.map {
-            URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath, isDirectory: true)
-        }
-        let service = try CollectionSyncService()
-        if options.collections.count == 1, let collection = options.collections.first {
-            let result = try await service.sync(
-                collection: collection,
-                accountName: options.accountName,
-                cookiesFromBrowser: options.browser,
-                browserProfile: options.profile,
-                browserContainer: options.container,
-                outputDirectory: outputURL,
-                mediaTypes: options.mediaTypes,
-                limit: options.limit,
-                dryRun: options.dryRun
-            )
-
-            if json {
-                try printJSON(result)
-            } else {
-                print("\(collection.displayName) \(result.dryRun ? "preview" : "sync")")
-                print("  scanned\t\(result.scanned)")
-                print("  unarchived\t\(result.unarchived)")
-                print("  downloaded\t\(result.downloaded)")
-                print("  skipped-archived\t\(result.skippedAlreadyArchived)")
-                print("  failed\t\(result.failed)")
-                print("  attempted\t\(result.attempted)")
-                print("  remaining\t\(result.remaining)")
-                if let reason = result.stoppedReason { print("  stopped\t\(reason)") }
-                if result.dryRun {
-                    print("  note\tDry run: no collection checkpoint or downloads were written.")
-                }
-                for failure in result.failures {
-                    print("  failure\t\(failure.mediaID)\t\(failure.error)")
-                    if let sourceURL = failure.sourceURL { print("  source\t\(failure.mediaID)\t\(sourceURL)") }
-                }
-            }
-            try checkSyncCompletion(
-                failed: result.failed, remaining: result.dryRun ? 0 : result.remaining,
-                stopped: result.stoppedReason != nil
-            )
-            return
-        }
-
-        let result = try await service.sync(
-            collections: options.collections,
-            accountName: options.accountName,
-            cookiesFromBrowser: options.browser,
-            browserProfile: options.profile,
-            browserContainer: options.container,
-            outputDirectory: outputURL,
-            mediaTypes: options.mediaTypes,
-            limit: options.limit,
-            dryRun: options.dryRun
-        )
+        let result = try await service.sync(request, outputDirectory: options.output, dryRun: options.dryRun)
         if json {
             try printJSON(result)
         } else {
-            print("\(collectionBatchDisplayName(options.collections)) \(result.dryRun ? "preview" : "sync")")
-            print("  collection-entries\t\(result.scannedOccurrences)")
-            print("  unique-media\t\(result.uniqueMedia)")
-            print("  overlap-merged\t\(result.duplicatesCollapsed)")
-            print("  unarchived\t\(result.unarchived)")
-            print("  downloaded\t\(result.downloaded)")
-            print("  skipped-archived\t\(result.skippedAlreadyArchived)")
-            print("  failed\t\(result.failed)")
-            print("  attempted\t\(result.attempted)")
-            print("  remaining\t\(result.remaining)")
-            if let reason = result.stoppedReason { print("  stopped\t\(reason)") }
-            if result.dryRun {
-                print("  note\tDry run: no collection checkpoint or downloads were written.")
-            }
+            print("collections\t\(result.collections.joined(separator: " + "))")
+            print("entries\t\(result.scannedOccurrences)")
+            print("unique-media\t\(result.uniqueMedia)")
+            print("unarchived\t\(result.unarchived)")
+            print("downloaded\t\(result.downloaded)")
+            print("skipped-archived\t\(result.skippedAlreadyArchived)")
+            print("failed\t\(result.failed)")
+            print("remaining\t\(result.remaining)")
+            if let reason = result.stoppedReason { print("stopped\t\(reason)") }
+            if result.dryRun { print("note\tDry run: nothing was downloaded or recorded.") }
             for failure in result.failures {
-                print("  failure\t\(failure.mediaID)\t\(failure.error)")
-                if let sourceURL = failure.sourceURL { print("  source\t\(failure.mediaID)\t\(sourceURL)") }
+                print("failure\t\(failure.mediaID)\t\(failure.sourceURL)\t\(failure.error)")
             }
         }
-        try checkSyncCompletion(
-            failed: result.failed, remaining: result.dryRun ? 0 : result.remaining,
-            stopped: result.stoppedReason != nil
-        )
-    }
-
-    private static func checkSyncCompletion(failed: Int, remaining: Int = 0, stopped: Bool = false) throws {
-        if failed > 0 || remaining > 0 || stopped {
-            throw CLIError.incompleteSync
-        }
+        if !result.isComplete { throw CLIError.incomplete }
     }
 
     private static func runIssues(arguments: [String], json: Bool) throws {
@@ -741,13 +586,9 @@ struct ClipBoxCommand {
                 throw CLIError.missingArgument("Usage: clipbox config output <folder|default>")
             }
             let value = arguments[1]
-            var preferences = try ClipBoxPreferencesStore.load()
-            if value == "default" {
-                preferences.outputDirectoryPath = nil
-            } else {
-                preferences.outputDirectoryPath = NSString(string: value).expandingTildeInPath
+            let preferences = try ClipBoxPreferencesStore.update {
+                $0.outputDirectoryPath = value == "default" ? nil : NSString(string: value).expandingTildeInPath
             }
-            try ClipBoxPreferencesStore.save(preferences)
             print(preferences.resolvedOutputDirectory.path)
 
         default:
@@ -772,23 +613,19 @@ struct ClipBoxCommand {
         }
     }
 
-    private static func printStatus(dependencies: ClipBoxDependencyStatus, historyCount: Int) {
+    private static func printStatus(tools: ToolReport, historyCount: Int) {
         print("ClipBox \(clipBoxVersion)")
         print("archive-records\t\(historyCount)")
-        print("yt-dlp\t\(dependencies.ytDlp.isAvailable ? "available" : "missing")\(dependencies.ytDlp.version.map { " (\($0))" } ?? "")")
-        print("ffmpeg\t\(dependencies.ffmpeg.isAvailable ? "available" : "missing")\(dependencies.ffmpeg.version.map { " (\($0))" } ?? "")")
-        print("gallery-dl\t\(dependencies.galleryDl.isAvailable ? "available" : "missing")\(dependencies.galleryDl.version.map { " (\($0))" } ?? "")")
-        print("sqlite\t\(dependencies.sqliteVersion)")
-        if !dependencies.ytDlp.isAvailable {
+        for tool in tools.all {
+            print("\(tool.name)\t\(tool.isAvailable ? "available" : "missing")\(tool.version.map { " (\($0))" } ?? "")")
+        }
+        if !tools.missing.isEmpty {
             print("")
-            print("Install yt-dlp before downloading, for example: brew install yt-dlp")
+            print("Install the missing tools: brew install \(tools.missing.map(\.name).joined(separator: " "))")
         }
     }
 
     private static func printFormats(_ media: MediaMetadata) {
-        print(media.title ?? "(untitled)")
-        print("site\t\(media.site)")
-        print("id\t\(media.mediaID)")
         print("")
         print("format\tresolution\tfps\tbitrate\text\tvideo\taudio")
         for format in media.formats {
@@ -799,22 +636,20 @@ struct ClipBoxCommand {
     }
 
     private static func printHelp(command: String? = nil, subcommand: String? = nil) {
+        let session = "[--browser <browser>] [--profile <directory>] [--container <name>]"
+        let range = "[--limit <n>|--all]"
         let usage = [
             "clipbox status [--json]",
             "clipbox gui",
             "clipbox paths [--json]",
-            "clipbox formats <url> [--browser <browser>] [--json]",
-            "clipbox download <url> [--output <folder>] [--browser <browser>] [--force] [--json]",
-            "clipbox scan youtube <liked|watch-later> [--media-types videos] [--browser chrome] [--limit <n>|--all] [--json]",
-            "clipbox sync youtube <liked|watch-later> [--media-types videos] [--browser chrome] [--limit <n>|--all] [--dry-run] [--output <folder>] [--json]",
+            "clipbox inspect <url> \(session) [--json]",
+            "clipbox download <url> [--items <1,3>] [--media-types <types>] [--output <folder>] \(session) [--force] [--json]",
             "clipbox session list [--json]",
-            "clipbox session check [--browser <browser>] [--profile <directory>] [--container <name>] [--username <expected-handle>] [--json]",
-            "clipbox scan x bookmarks [--media-types videos,photos,animated] [--browser chrome] [--limit <n>|--all] [--json]",
-            "clipbox scan x likes --username <handle> [--media-types videos,photos,animated] [--browser chrome] [--limit <n>|--all] [--json]",
-            "clipbox scan x all --username <handle> [--media-types videos,photos,animated] [--browser chrome] [--limit <n>|--all] [--json]",
-            "clipbox sync x <bookmarks|likes|all> [--username <handle>] [--media-types videos,photos,animated] [--browser chrome] [--limit <n>|--all] [--dry-run] [--output <folder>] [--json]",
-            "clipbox scan instagram saved [--browser chrome] [--profile <name>] [--limit <n>|--all] [--json]",
-            "clipbox sync instagram saved [--browser chrome] [--profile <name>] [--limit <n>|--all] [--dry-run] [--output <folder>] [--json]",
+            "clipbox session check \(session) [--username <expected-handle>] [--json]",
+            "clipbox scan x <bookmarks|likes|all> [--username <handle>] [--media-types <types>] \(session) \(range) [--json]",
+            "clipbox scan youtube <liked|watch-later|all> \(session) \(range) [--json]",
+            "clipbox scan instagram saved \(session) \(range) [--json]",
+            "clipbox sync <x|youtube|instagram> <collection> [scan options] [--dry-run] [--output <folder>] [--json]",
             "clipbox issues [--next | --id <id> | --acknowledge <id> --revision <uuid>] [--json]",
             "clipbox history [--limit <n>] [--json]",
             "clipbox history export <file.{jsonl|csv|xlsx}> [--format <format>] [--json]",
@@ -825,8 +660,8 @@ struct ClipBoxCommand {
             "clipbox adapter list [--json]",
             "clipbox adapter path <id>",
             "clipbox adapter doctor <id> [--json]",
-            "clipbox adapter scan <id> <collection> [--browser safari] [--limit <n>|--all] [--json]",
-            "clipbox adapter sync <id> <collection> [--browser safari] [--limit <n>|--all] [--dry-run] [--output <folder>] [--json]",
+            "clipbox adapter scan <id> <collection> [--browser safari] \(range) [--json]",
+            "clipbox adapter sync <id> <collection> [--browser safari] \(range) [--dry-run] [--output <folder>] [--json]",
             "clipbox config show [--json]",
             "clipbox config output <folder|default>",
             "clipbox --version",
@@ -846,9 +681,12 @@ struct ClipBoxCommand {
         for line in matching.isEmpty ? usage : matching {
             print("  \(line)")
         }
-        if command == nil || command == "scan" || command == "sync" {
-            print("  X scan/sync also accept --profile <directory> and --container <Firefox container>.")
-        }
+        print("""
+
+        Media types: videos, photos, animated, all (comma-separated).
+        Collections default to Chrome and the newest 100 entries. X Likes needs --username.
+        Exit codes: 0 finished, 1 could not run, 2 ran but some items failed or remain.
+        """)
     }
 
     private static func removeFlag(_ flag: String, from arguments: inout [String]) -> Bool {
@@ -891,97 +729,67 @@ struct ClipBoxCommand {
         return browser
     }
 
-    private static func parseCollectionOptions(
-        arguments: [String],
-        allowDryRun: Bool
-    ) throws -> CollectionCommandOptions {
-        guard arguments.count >= 2 else {
-            throw CLIError.missingArgument(
-                "Collection must be `youtube liked`, `youtube watch-later`, `x bookmarks`, `x likes`, `x all`, or `instagram saved`."
-            )
+    private static func takeSession(from arguments: inout [String]) throws -> BrowserSession? {
+        let browser = try parseBrowser(try removeOption("--browser", from: &arguments))
+        let profile = try removeOption("--profile", from: &arguments)
+        let container = try removeOption("--container", from: &arguments)
+        guard let browser else {
+            guard profile == nil, container == nil else {
+                throw CLIError.missingArgument("--profile and --container need --browser.")
+            }
+            return nil
         }
+        return BrowserSession(browser: browser, profile: profile, container: container)
+    }
 
-        let site = arguments[0].lowercased()
-        let collectionToken = arguments[1].lowercased()
-        let collections: [BuiltInCollection]
-        if ["x", "twitter"].contains(site), ["all", "both"].contains(collectionToken) {
-            collections = [.xLikes, .xBookmarks]
-        } else if let collection = BuiltInCollection.resolve(
-            site: arguments[0],
-            collection: arguments[1]
-        ) {
-            collections = [collection]
-        } else {
-            throw CLIError.missingArgument(
-                "Collection must be `youtube liked`, `youtube watch-later`, `x bookmarks`, `x likes`, `x all`, or `instagram saved`."
-            )
+    private static func takeOutput(from arguments: inout [String]) throws -> URL? {
+        try removeOption("--output", from: &arguments).map {
+            URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath, isDirectory: true)
         }
+    }
 
-        var remaining = Array(arguments.dropFirst(2))
-        let all = removeFlag("--all", from: &remaining)
-        let dryRun = allowDryRun && removeFlag("--dry-run", from: &remaining)
-        let rawBrowser = try removeOption("--browser", from: &remaining) ?? BrowserCookieSource.chrome.rawValue
-        guard let browser = try parseBrowser(rawBrowser) else {
-            throw CLIError.invalidArgument("A browser cookie source is required for authenticated collections.")
-        }
-        let profile = try removeOption("--profile", from: &remaining)
-        let container = try removeOption("--container", from: &remaining)
-        if collections.contains(where: { !["twitter", "instagram"].contains($0.site) }), profile != nil || container != nil {
-            throw CLIError.invalidArgument("--profile and --container apply to browser-backed X and Instagram collections only.")
-        }
-        let rawLimit = try removeOption("--limit", from: &remaining)
-        let accountName = try removeOption("--username", from: &remaining)
-        let rawMediaTypes = try removeOption("--media-types", from: &remaining)
-        let mediaTypes = try parseMediaTypes(rawMediaTypes)
-        let output = allowDryRun ? try removeOption("--output", from: &remaining) : nil
-
-        if collections.contains(where: \.requiresAccountName),
-           accountName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
-            throw CLIError.missingArgument("X Likes (including `x all`) requires --username <handle>.")
-        }
-
-        if all, rawLimit != nil {
-            throw CLIError.invalidArgument("Use either --all or --limit, not both.")
-        }
-        let limit: Int?
-        if all {
-            limit = nil
-        } else if let rawLimit {
-            guard let parsed = Int(rawLimit), parsed > 0 else {
+    private static func takeRunOptions(from arguments: inout [String], isSync: Bool) throws -> RunOptions {
+        let all = removeFlag("--all", from: &arguments)
+        let rawLimit = try removeOption("--limit", from: &arguments)
+        if all, rawLimit != nil { throw CLIError.invalidArgument("Use either --all or --limit, not both.") }
+        let limit = try rawLimit.map {
+            guard let value = Int($0), value > 0 else {
                 throw CLIError.invalidArgument("--limit must be a positive integer")
             }
-            limit = parsed
-        } else {
-            limit = 100
+            return value
         }
-
-        if !remaining.isEmpty {
-            throw CLIError.invalidArgument("Unexpected arguments: \(remaining.joined(separator: " "))")
-        }
-
-        return CollectionCommandOptions(
-            collections: collections,
-            browser: browser,
-            profile: profile,
-            container: container,
-            accountName: accountName,
-            mediaTypes: mediaTypes,
-            limit: limit,
-            dryRun: dryRun,
-            output: output
+        return RunOptions(
+            limit: all ? nil : limit ?? 100,
+            dryRun: isSync && removeFlag("--dry-run", from: &arguments),
+            output: isSync ? try takeOutput(from: &arguments) : nil
         )
     }
 
-    private static func collectionBatchDisplayName(_ collections: [BuiltInCollection]) -> String {
-        if collections == [.xLikes, .xBookmarks] || collections == [.xBookmarks, .xLikes] {
-            return "X Likes + Bookmarks"
+    private static func takeCollectionRequest(from arguments: inout [String], limit: Int?) throws -> CollectionRequest {
+        let session = try takeSession(from: &arguments) ?? BrowserSession(browser: .chrome)
+        let handle = try removeOption("--username", from: &arguments)
+        let mediaTypes = try parseMediaTypes(try removeOption("--media-types", from: &arguments))
+        try validatePositionals(arguments, atMost: 2)
+        let collections: [BuiltInCollection] = arguments.count < 2 ? [] : {
+            switch (arguments[0].lowercased(), arguments[1].lowercased()) {
+            case ("x", "all"), ("twitter", "all"): [.xLikes, .xBookmarks]
+            case ("youtube", "all"): [.youtubeLiked, .youtubeWatchLater]
+            default: BuiltInCollection.resolve(site: arguments[0], collection: arguments[1]).map { [$0] } ?? []
+            }
+        }()
+        guard !collections.isEmpty else {
+            throw CLIError.missingArgument(
+                "Collection must be `x bookmarks|likes|all`, `youtube liked|watch-later|all`, or `instagram saved`."
+            )
         }
-        return collections.map(\.displayName).joined(separator: " + ")
+        return try CollectionRequest(
+            collections: collections, session: session, handle: handle, mediaTypes: mediaTypes, limit: limit
+        )
     }
 
     private static func parseMediaTypes(_ rawValue: String?) throws -> MediaTypeSelection {
         guard let rawValue else {
-            return .defaultSelection
+            return .all
         }
 
         var types = Set<MediaAssetType>()
@@ -1062,13 +870,37 @@ private struct SessionCheckPayload: Encodable {
     let session: BrowserSession
     let connected: Bool
     let message: String
-    let failureKind: String?
     let checkedAt: Date
 }
 
-private struct StatusPayload: Codable {
-    let dependencies: ClipBoxDependencyStatus
+private struct StatusPayload: Encodable {
+    let version: String
+    let tools: ToolReport
     let historyCount: Int
+}
+
+private struct DownloadPayload: Encodable {
+    let status: String
+    let media: MediaMetadata
+    var outputPath: String?
+    var error: String?
+
+    init(_ outcome: DownloadOutcome) {
+        switch outcome {
+        case .downloaded(let media, let path):
+            (status, self.media, outputPath) = ("downloaded", media, path)
+        case .skippedAlreadyArchived(let media, let path):
+            (status, self.media, outputPath) = ("alreadyArchived", media, path)
+        }
+    }
+
+    init(_ asset: MediaAsset, error: Error) {
+        (status, media, self.error) = ("failed", asset.media, error.localizedDescription)
+    }
+
+    var line: String {
+        [status, "\(media.site):\(media.mediaID)", error ?? outputPath ?? "-"].joined(separator: "\t")
+    }
 }
 
 private struct PathsPayload: Codable {
@@ -1078,14 +910,8 @@ private struct PathsPayload: Codable {
     let adapters: String
 }
 
-private struct CollectionCommandOptions {
-    let collections: [BuiltInCollection]
-    let browser: BrowserCookieSource
-    let profile: String?
-    let container: String?
-    let accountName: String?
-    let mediaTypes: MediaTypeSelection
+private struct RunOptions {
     let limit: Int?
     let dryRun: Bool
-    let output: String?
+    let output: URL?
 }

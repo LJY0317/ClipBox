@@ -3,10 +3,12 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
 
 jobs:
   test:
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
       - name: Swift version
@@ -14,8 +16,20 @@ jobs:
       - name: Swift build
         run: swift build
       - name: Swift tests
-        run: swift test
+        run: swift test --parallel
       - name: CLI contracts
         run: python3 tools/check-cli.py "$(swift build --show-bin-path)/clipbox"
+      - name: Installer
+        run: python3 tools/check-install.py "$(swift build --show-bin-path)"
       - name: Privacy tool syntax
         run: python3 -m py_compile tools/privacy_check.py
+
+  # ClipBox relies on gallery-dl internals, so check each new upstream release.
+  gallery-dl:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the current gallery-dl
+        run: python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install gallery-dl
+      - name: X identity and listing
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/check-gallery-auth.py'

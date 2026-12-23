@@ -23,19 +23,23 @@ The shared core records the outcome of link inspection and download, collection 
 
 ## Focused verification
 
-| Area | Start at | Existing test filter or command |
+| Area | Start at | Test filter or command |
 | --- | --- | --- |
-| Journal, review, retention | `IssueJournal.swift` | `swift test --filter IssueJournalTests` |
-| Links / yt-dlp | `ClipBoxService.swift`, `YtDlpClient.swift` | `swift test --filter 'testYtDlp|testSingleXPost'` |
-| Collection scan, resume, retry | `CollectionSyncService.swift`, `GalleryDlClient.swift` | `swift test --filter 'testX|testInstagram|testYouTubeCollection|testRetryFailures|testRestartAfterCancellation|testCancelledFailureRetry'` |
-| Browser/session | `BrowserSession.swift`, `GalleryDlClient.swift` | `swift test --filter BrowserSessionTests` |
-| Private adapters | `PrivateAdapterManager.swift`, `PrivateAdapterSyncService.swift` | `swift test --filter testPrivateAdapter` |
-| Archive / portability | `ArchiveStore.swift`, `BackupService.swift`, `HistoryExchangeService.swift` | `swift test --filter 'testArchive|testPortableBackup|testHistoryExchange'` |
+| Journal, review, retention | `Diagnostics/IssueJournal.swift` | `swift test --filter IssueJournalTests` |
+| Links, yt-dlp, downloading | `Links/`, `Engines/YtDlpClient.swift` | `swift test --filter LinkTests` |
+| Collections, resume, retry | `Collections/CollectionService.swift`, `Engines/GalleryDlClient.swift` | `swift test --filter CollectionTests` |
+| Browser sign-ins | `Engines/BrowserSession.swift` | `swift test --filter BrowserSessionTests` |
+| Processes, tools, preferences | `Runtime/` | `swift test --filter RuntimeTests` |
+| Private adapters | `Adapters/` | `swift test --filter PrivateAdapterTests` |
+| Archive and portability | `Archive/` | `swift test --filter ArchiveTests` |
+| gallery-dl compatibility | `Engines/GalleryBridge.swift` | `tools/check-gallery-auth.py`, run with gallery-dl's own Python |
 | CLI | `ClipBoxCommand.swift` | `python3 tools/check-cli.py "$(swift build --show-bin-path)/clipbox"` after building |
-| Installation | `tools/install-dev.sh`, `tools/uninstall-dev.sh` | `python3 tools/check-install.py "$(swift build --show-bin-path)"` after building both products |
+| Installation | `tools/install-dev.sh`, `tools/uninstall-dev.sh` | `python3 tools/check-install.py "$(swift build --show-bin-path)"` after building |
+
+`Tests/ClipBoxCoreTests/Fixtures.swift` holds one set of stand-ins for yt-dlp, gallery-dl and curl. Steer them with small files instead of writing a new fake for each test.
 
 Paths above refer to Sources/ClipBoxCore unless specified (CLI is Sources/ClipBoxCLI). Use focused tests while iterating; run the normal suite once for an integrated change. The CLI check uses a fake tool and temporary data/download directories. It tests CLI parsing, partial sync status, candidate aggregation, acknowledgment/reopening and diagnostic privacy without any browser login or network. The install check reuses built products and exercises install, two injected rename failures, update and removal in an isolated home. Before public release use the existing privacy audit and normal release workflow.
 
 The journal does not observe shell installation/packaging, process crashes before the outer operation returns, arbitrary browser discovery, or every internal retry. Do not add extra instrumentation or automatic self-editing unless real repeated investigation demonstrates value. For installation errors begin with the existing script result and Git/test evidence. No automatic code modification, polling, AI scheduling, or raw log database is required.
 
-For password prompts and first-preview authentication, see [X browser sessions](x-browser-sessions.md#password-prompts). Focused check: `swift test --filter 'testFirstXPreview|testFailedNewPreview|testConsumedXPreview|BrowserAuthObservationTests'`. More than two cookie loads in a first paged preview creates an advisory `redundantAuthentication` candidate. Do not apply that budget to multi-page syncs or media refreshes.
+For password prompts and first-preview authentication, see [X browser sessions](x-browser-sessions.md#password-prompts). Focused check: `swift test --filter 'CollectionTests|BrowserAuthObservationTests'`. More than two cookie loads in a first paged preview creates an advisory `redundantAuthentication` candidate. Do not apply that budget to multi-page syncs or media refreshes.
