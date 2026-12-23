@@ -13,7 +13,6 @@ Planned work only. Finished features are listed in the [README](README.md).
 
 - Manual quality selection
 - Resuming a stopped link download from the library
-- App icon
 
 ## Private adapters
 

@@ -71,6 +71,14 @@ chmod 755 "$destination/Contents/MacOS/ClipBox"
 cp "$project_root/apps/macos/Info.plist" "$destination/Contents/Info.plist"
 cp "$project_root/LICENSE" "$destination/Contents/Resources/LICENSE.txt"
 
+# actool requires a file for the plist keys it suggests; Info.plist already has them.
+icon_plist=$(mktemp)
+trap 'rm -f "$icon_plist"' EXIT
+xcrun actool "$project_root/apps/macos/AppIcon.icon" --compile "$destination/Contents/Resources" \
+    --app-icon AppIcon --platform macosx \
+    --minimum-deployment-target "$(/usr/bin/plutil -extract LSMinimumSystemVersion raw -o - "$destination/Contents/Info.plist")" \
+    --output-partial-info-plist "$icon_plist" --errors --warnings --output-format human-readable-text >&2
+
 /usr/bin/plutil -lint "$destination/Contents/Info.plist" >/dev/null
 if [ "$codesign_identity" = '-' ]; then
     printf '%s\n' 'Signing ClipBox.app ad-hoc (no stable local signing identity found).' >&2

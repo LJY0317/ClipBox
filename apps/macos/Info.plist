@@ -8,6 +8,10 @@
     <string>ClipBox</string>
     <key>CFBundleExecutable</key>
     <string>ClipBox</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.LJY0317.ClipBox</string>
     <key>CFBundleInfoDictionaryVersion</key>
