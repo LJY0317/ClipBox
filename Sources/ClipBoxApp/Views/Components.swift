@@ -33,6 +33,14 @@ extension BuiltInCollection {
 }
 
 struct Thumbnail: View {
+    /// Thumbnails show what the user saved, so they are fetched without cookies and never reach the disk.
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = URLCache(memoryCapacity: 64 << 20, diskCapacity: 0)
+        return URLSession(configuration: configuration)
+    }()
+
     let address: String?
     let type: MediaAssetType
 
@@ -42,6 +50,7 @@ struct Thumbnail: View {
         } placeholder: {
             Image(systemName: type.symbol).font(.title3).foregroundStyle(.tertiary)
         }
+        .asyncImageURLSession(Self.session)
         .frame(width: 72, height: 48)
         .background(.quaternary)
         .clipShape(.rect(cornerRadius: 6))

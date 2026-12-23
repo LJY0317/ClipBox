@@ -9,18 +9,18 @@ It must not contain personal/custom site domains or URLs, private adapters/profi
 Runtime and private adapter data belongs in the user's macOS Application Support/configuration location, outside the Git checkout:
 
 ```text
-ClipBox user data/
-├── config/
-├── archive/history.sqlite3
-├── adapters/
-├── profiles/
-├── privacy/denylist.txt
-└── logs/
+ClipBox/
+├── config.json              preferences
+├── archive/history.sqlite3  download history
+├── archive/diagnostics/     failure counts, at most 256 KiB
+├── adapters/                private sites
+├── coordination/            empty lock files and X cooldowns
+└── privacy/denylist.txt
 ```
 
 `privacy/denylist.txt` is private and may list hostnames or strings that must never occur in staged or published source. The privacy checker reads it from outside the repository.
 
-For authenticated X collections, ClipBox remembers a verified browser/profile selection and optionally the account handle in its local preferences (mode 0600). These are non-secret local preferences and may be present in a user-requested preferences backup. “Forget” removes them. No session tokens or cookies are stored there.
+ClipBox remembers the chosen browser profile and the optional X handle in `config.json` (mode 0600). They are not secrets, and a backup includes them. No session tokens or cookies are stored there.
 
 The gallery-dl adapter reads browser cookies at runtime. It ignores external gallery-dl configuration, scopes Chromium/Firefox cookie reads to the active built-in site's domain (`.x.com` for X and `.instagram.com` for Instagram), disables cookie export and persistent gallery-dl caching, and does not print raw extraction failures. X Likes and Bookmarks share one process and its in-memory cookie cache. Authenticated X/Instagram work uses a hashed site + browser-session coordination key so concurrent ClipBox processes do not duplicate the same site/session operation; profile paths or cookie values are not written into the lock filename. Previews are memory-only and expire after 10 minutes. Process stdin/stdout/stderr use concurrently drained memory pipes, not temporary text files. The process arguments contain no cookie values.
 

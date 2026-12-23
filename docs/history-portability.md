@@ -17,7 +17,7 @@ The SQLite file is created with SQLite's online backup API rather than copying a
 
 Merge is deliberately non-destructive. An incoming failed/discovered record cannot downgrade an item already known to have downloaded successfully, and an existing output path is retained when possible. This allows histories from multiple Macs to be combined safely.
 
-Preferences are included for portability but are not restored by default because an old Mac's external-drive path may not exist on the new Mac. CLI/GUI restore can opt into restoring the saved download-folder preference.
+Preferences are included for portability but are not restored by default because an old Mac's external-drive path may not exist on the new Mac. Both the CLI and the app can restore them when asked.
 
 The implemented exchange formats are:
 

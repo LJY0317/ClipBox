@@ -46,10 +46,6 @@ public enum ClipBoxPaths {
         applicationSupportDirectory.appendingPathComponent("adapters", isDirectory: true)
     }
 
-    public static var profilesDirectory: URL {
-        applicationSupportDirectory.appendingPathComponent("profiles", isDirectory: true)
-    }
-
     public static var privacyDirectory: URL {
         applicationSupportDirectory.appendingPathComponent("privacy", isDirectory: true)
     }
@@ -59,7 +55,6 @@ public enum ClipBoxPaths {
             applicationSupportDirectory,
             archiveDirectory,
             adaptersDirectory,
-            profilesDirectory,
             privacyDirectory,
         ]
 

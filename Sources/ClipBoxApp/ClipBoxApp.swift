@@ -31,12 +31,6 @@ struct ClipBoxApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = Result { try AppModel() }
 
-    /// Thumbnails show what the user saved, so they are fetched without cookies and never reach the disk.
-    func applicationWillFinishLaunching(_ notification: Notification) {
-        URLCache.shared = URLCache(memoryCapacity: 64 << 20, diskCapacity: 0)
-        HTTPCookieStorage.shared.cookieAcceptPolicy = .never
-    }
-
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
